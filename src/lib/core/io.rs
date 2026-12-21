@@ -3,9 +3,38 @@ use csv;
 use grep_cli::stdout;
 use gzp::{deflate::Gzip, BgzfSyncReader, Compression, ZBuilder};
 use std::fs::File;
-use std::io::{self, BufReader, BufWriter, Read, Write};
+use std::io::{self, BufRead, BufReader, BufWriter, Read, Write};
 use std::path::Path;
 use termcolor::ColorChoice;
+
+/// Read a plain, gzip or BGZF text file. Sniff the buffered prefix without
+/// reopening the file. MultiGzDecoder also checks members after the first one.
+pub fn open_text(path: impl AsRef<Path>) -> io::Result<Box<dyn BufRead + Send>> {
+    const BUFFER: usize = 128 * 1024;
+    let path = path.as_ref();
+    let mut input = BufReader::with_capacity(BUFFER, File::open(path)?);
+    let prefix = input.fill_buf()?;
+    // A valid gzip stream has a header even when its payload is empty.
+    // An interrupted download must not silently disable an exclusion mask.
+    if prefix.is_empty()
+        && path.extension().is_some_and(|ext| {
+            ["gz", "gzip", "bgz", "bgzf"]
+                .iter()
+                .any(|name| ext.eq_ignore_ascii_case(name))
+        })
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::UnexpectedEof,
+            format!("{}: empty file, missing gzip header", path.display()),
+        ));
+    }
+    if prefix.starts_with(&[0x1f, 0x8b]) {
+        let decoder = flate2::bufread::MultiGzDecoder::new(input);
+        Ok(Box::new(BufReader::with_capacity(BUFFER, decoder)))
+    } else {
+        Ok(Box::new(input))
+    }
+}
 
 /// Build a CSV reader for optional file/stdin sources.
 pub fn get_reader<P: AsRef<Path>>(
@@ -89,6 +118,34 @@ mod tests {
     use tempfile::tempdir;
 
     #[test]
+    fn text_reader_sniffs_members_and_checks_the_final_trailer() {
+        use flate2::{write::GzEncoder, Compression};
+        use std::io::Write;
+
+        let dir = tempdir().unwrap();
+        let file = dir.path().join("sites.tsv");
+        let mut encoded = Vec::new();
+        for part in [b"CHR\tPOS\nchr".as_slice(), b"1\t2\n"] {
+            let mut gz = GzEncoder::new(&mut encoded, Compression::fast());
+            gz.write_all(part).unwrap();
+            gz.finish().unwrap();
+        }
+        std::fs::write(&file, &encoded).unwrap();
+        let mut data = String::new();
+        super::open_text(&file)
+            .unwrap()
+            .read_to_string(&mut data)
+            .unwrap();
+        assert_eq!(data, "CHR\tPOS\nchr1\t2\n");
+        encoded.pop();
+        std::fs::write(&file, encoded).unwrap();
+        assert!(super::open_text(&file)
+            .unwrap()
+            .read_to_end(&mut Vec::new())
+            .is_err());
+    }
+
+    #[test]
     fn plain_tsv_roundtrip_works() {
         let dir = tempdir().unwrap();
         let path = dir.path().join("plain.tsv");
@@ -104,12 +161,7 @@ mod tests {
         let mut reader = get_reader(&out, true, false).unwrap();
         let rows: Vec<Vec<String>> = reader
             .records()
-            .map(|r| {
-                r.unwrap()
-                    .iter()
-                    .map(|x| x.to_string())
-                    .collect::<Vec<_>>()
-            })
+            .map(|r| r.unwrap().iter().map(|x| x.to_string()).collect::<Vec<_>>())
             .collect();
 
         assert_eq!(rows.len(), 1);

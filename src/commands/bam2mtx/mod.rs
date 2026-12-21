@@ -73,7 +73,6 @@ pub fn run_bam2mtx(args: Bam2MtxArgs) -> Result<()> {
         compression: Some("gzip".to_string()),
         threads: active_threads,
         chunk_size,
-        matrix_density: args.matrix_density,
         batch_size: chunk_size,
         total_positions: manifest_positions,
         triplet_spill_nnz: (chunk_size as usize * 16).max(500_000),
@@ -144,8 +143,7 @@ pub fn run_bam2mtx(args: Bam2MtxArgs) -> Result<()> {
                 builder_barcodes,
                 builder_contigs,
             );
-            let adata = converter.convert_streaming_channel(rx, &builder_output)?;
-            converter.write_to_file(&adata, &builder_output)?;
+            converter.convert_streaming_channel(rx, &builder_output)?;
             Ok(())
         })?;
 

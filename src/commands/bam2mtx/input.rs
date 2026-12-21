@@ -1,13 +1,12 @@
 use anyhow::{Context, Result};
-use flate2::read::GzDecoder;
 use polars::prelude::*;
 use rayon::prelude::*;
-use std::fs::File;
-use std::io::{Cursor, Read};
+use std::io::{BufRead, Cursor};
 use std::path::Path;
 
-/// Minimum buffer capacity used when chunking positions to avoid frequent reallocations.
-const MIN_CHUNK_BUFFER_CAPACITY: usize = 512;
+/// Cap the initial allocation; the normal chunk limit is a depth budget, not
+/// a number of positions. Buffers grow normally if more positions fit.
+const MAX_INITIAL_CHUNK_CAPACITY: usize = 512;
 
 /// Represents a genomic position parsed from the TSV manifest.
 #[derive(Debug, Clone)]
@@ -58,37 +57,25 @@ enum ChunkKind {
 pub fn read_positions<P: AsRef<Path>>(tsv_path: P) -> Result<Vec<GenomicPosition>> {
     let path = tsv_path.as_ref();
 
-    let mut raw = Vec::new();
-    if path.extension().is_some_and(|ext| ext == "gz") {
-        let mut decoder = GzDecoder::new(File::open(path)?);
-        decoder.read_to_end(&mut raw)?;
-    } else {
-        let mut file = File::open(path)?;
-        file.read_to_end(&mut raw)?;
-    }
-
-    let mut processed = Vec::with_capacity(raw.len());
-    let mut start = 0;
-    while start < raw.len() {
-        let end = raw[start..]
-            .iter()
-            .position(|&b| b == b'\n')
-            .map(|offset| start + offset)
-            .unwrap_or(raw.len());
-        let line = &raw[start..end];
-
-        if !line.is_empty() && line[0] != b'#' {
-            for &byte in line {
-                if byte == b'\r' {
-                    continue;
+    // Keep the existing Polars inference and normalization, but never hold
+    // a second copy of the entire decompressed manifest.
+    let mut input = redicat_lib::core::io::open_text(path)?;
+    let mut processed = Vec::new();
+    let mut line = Vec::new();
+    while input.read_until(b'\n', &mut line)? != 0 {
+        if !matches!(line[0], b'#' | b'\n') {
+            for &byte in &line {
+                match byte {
+                    b'\r' | b'\n' => (),
+                    b'\t' => processed.push(b','),
+                    _ => processed.push(byte),
                 }
-                processed.push(if byte == b'\t' { b',' } else { byte });
             }
             processed.push(b'\n');
         }
-
-        start = end.saturating_add(1);
+        line.clear();
     }
+    drop(input);
 
     let thread_budget = num_cpus::get().clamp(1, 64);
     let options = CsvReadOptions::default()
@@ -236,17 +223,9 @@ pub fn chunk_positions(
 
     let normal_limit = chunk_size.max(1);
     let hotspot_limit = chunk_size_max_depth.max(1);
-    let base_capacity = normal_limit
-        .max(hotspot_limit)
-        .max(MIN_CHUNK_BUFFER_CAPACITY);
-
-    let estimated_chunks = if hotspot_limit == 0 {
-        positions.len()
-    } else {
-        positions.len().saturating_add(hotspot_limit - 1) / hotspot_limit
-    };
-    let mut chunks = Vec::with_capacity(estimated_chunks.max(1));
-    let mut current_chunk: Vec<GenomicPosition> = Vec::with_capacity(base_capacity);
+    let total_positions = positions.len();
+    let mut chunks = Vec::new();
+    let mut current_chunk: Vec<GenomicPosition> = Vec::new();
     let mut current_chrom: Option<String> = None;
     let mut current_kind = ChunkKind::Normal;
     let mut current_weight: usize = 0;
@@ -264,7 +243,6 @@ pub fn chunk_positions(
             positions: std::mem::take(chunk),
             near_max_depth_count: near_total,
         });
-        chunk.reserve(base_capacity);
         *weight = 0;
         *chrom = None;
         *near_count = 0;
@@ -277,6 +255,17 @@ pub fn chunk_positions(
             ChunkKind::NearMax
         } else {
             ChunkKind::Normal
+        };
+        // This weight also gives a bounded initial estimate of how many
+        // positions will fit. In particular, a two-site hotspot must not
+        // reserve the normal chunk's 100,000-position capacity.
+        let position_weight = if position_kind == ChunkKind::Normal {
+            (position.depth as usize)
+                .saturating_add(position.ref_skip as usize)
+                .saturating_add(position.fail as usize)
+                .max(1)
+        } else {
+            1
         };
 
         let contig_changed = current_chrom
@@ -296,21 +285,18 @@ pub fn chunk_positions(
         if current_chunk.is_empty() {
             current_kind = position_kind;
             current_chrom = Some(position.chrom.clone());
+            let initial_capacity = match current_kind {
+                ChunkKind::Normal => (normal_limit - 1) / position_weight + 1,
+                ChunkKind::NearMax => hotspot_limit,
+            }
+            .min(MAX_INITIAL_CHUNK_CAPACITY)
+            .min(total_positions);
+            current_chunk.reserve_exact(initial_capacity);
         }
 
         if position.near_max_depth {
             current_near = current_near.saturating_add(1);
         }
-
-        // Calculate the weight for this position: DEPTH + REF_SKIP + FAIL
-        let position_weight = if current_kind == ChunkKind::Normal {
-            (position.depth as usize)
-                .saturating_add(position.ref_skip as usize)
-                .saturating_add(position.fail as usize)
-                .max(1)
-        } else {
-            1
-        };
 
         current_chunk.push(position);
 
@@ -369,6 +355,61 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn manifest_preserves_comments_crlf_order_and_gzip_members() {
+        use flate2::{write::GzEncoder, Compression};
+        use std::io::Write;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("bulk.tsv.gz");
+        let mut data = Vec::new();
+        for part in [
+            "# info\r\nCHR\tPOS\tDEPTH\tINS\tDEL\tREF_SKIP\tFAIL\tNEAR_MAX_DEPTH\r\nchr1\t9\t8\t0\t0\t0\t1\ttrue\r\n",
+            "\n# skip\nchr1\t3\t4\t1\t2\t3\t0\tfalse",
+        ] {
+            let mut encoder = GzEncoder::new(&mut data, Compression::fast());
+            encoder.write_all(part.as_bytes()).unwrap();
+            encoder.finish().unwrap();
+        }
+        std::fs::write(&path, &data).unwrap();
+        let positions = read_positions(&path).unwrap();
+        assert_eq!(positions.len(), 2);
+        let first = &positions[0];
+        assert_eq!((first.pos, first.depth, first.ins, first.del, first.ref_skip), (3, 4, 1, 2, 3));
+        assert!(!first.near_max_depth);
+        assert_eq!((positions[1].pos, positions[1].fail), (9, 1));
+        assert!(positions[1].near_max_depth);
+        data.pop();
+        std::fs::write(&path, data).unwrap();
+        assert!(read_positions(&path).is_err());
+    }
+
+
+    #[test]
+    fn chunk_positions_allocates_by_position_count_not_depth_budget() {
+        let make_position = |pos, near_max_depth| GenomicPosition {
+            chrom: "chr1".to_string(),
+            pos,
+            depth: 100_000,
+            ins: 0,
+            del: 0,
+            ref_skip: 0,
+            fail: 0,
+            near_max_depth,
+        };
+        let hotspots = (1..=20).map(|pos| make_position(pos, true)).collect();
+        let chunks = chunk_positions(hotspots, 100_000, 2);
+        assert_eq!(chunks.len(), 10);
+        for chunk in chunks {
+            assert_eq!(chunk.len(), 2);
+            assert_eq!(chunk.positions.capacity(), 2);
+        }
+
+        let normal = (1..=20).map(|pos| make_position(pos, false)).collect();
+        let chunks = chunk_positions(normal, 100_000, 2);
+        assert_eq!(chunks.len(), 20);
+        assert!(chunks.iter().all(|chunk| chunk.positions.capacity() == 1));
+    }
 
     #[test]
     fn chunk_positions_respects_near_max_chunk_size() {

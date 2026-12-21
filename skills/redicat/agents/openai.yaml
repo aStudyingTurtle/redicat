@@ -1,0 +1,4 @@
+interface:
+  display_name: "REDiCAT"
+  short_description: "Install REDiCAT and quantify single-cell RNA editing"
+  default_prompt: "Use $redicat to measure Dfam AG and C-to-U editing outside gnomAD common variants from one hg38 count matrix."

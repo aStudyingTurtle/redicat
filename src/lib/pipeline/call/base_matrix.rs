@@ -1,7 +1,7 @@
 //! Optimized base matrix operations with efficient memory usage
 
 use crate::core::error::{RedicatError, Result};
-use crate::core::sparse::SparseOps;
+use crate::core::sparse::{ColumnSelection, SparseOps};
 use log::info;
 use nalgebra_sparse::CsrMatrix;
 use polars::prelude::*;
@@ -102,8 +102,8 @@ pub fn filter_sites_by_coverage(
 /// Optimized site filtering with sequential take-filter-reinsert to minimize peak memory.
 /// Each layer is removed before filtering so the old matrix can be freed before or
 /// during construction of the filtered matrix, keeping at most one old+new pair in
-/// memory at a time.  The column filtering itself (`filter_columns_u32`) is still
-/// internally parallelized via rayon.
+/// memory at a time. Column filtering walks the existing CSR rows directly;
+/// the all-pass case returns the original layers without copying them.
 pub fn apply_site_filter(
     mut adata: AnnDataContainer,
     filter_mask: &[bool],
@@ -121,12 +121,19 @@ pub fn apply_site_filter(
         ));
     }
 
+    // The common all-pass case must not copy every sparse layer just to
+    // reconstruct an identical matrix and DataFrame.
+    if filter_mask.len() == adata.n_vars && selected_indices.len() == adata.n_vars {
+        return Ok(adata);
+    }
+
     // Process layers one at a time: remove → filter → reinsert.
     // This ensures only one (old + new) matrix pair is live at any moment.
+    let selection = ColumnSelection::new(adata.n_vars, &selected_indices);
     let layer_names: Vec<String> = adata.layers.keys().cloned().collect();
     for name in layer_names {
         let matrix = adata.layers.remove(&name).unwrap();
-        let filtered = SparseOps::filter_columns_u32(&matrix, &selected_indices)?;
+        let filtered = selection.filter(&matrix)?;
         // `matrix` is dropped here, freeing the old allocation
         drop(matrix);
         adata.layers.insert(name, filtered);
@@ -312,9 +319,11 @@ mod tests {
         set_var_names(&mut adata, vec!["chr1:1", "chr1:2", "chr1:3"]);
         adata.layers.insert("G1".to_string(), make_matrix(2, 3, vec![(0, 0, 42)]));
         let mask = vec![true, true, true];
+        let values_ptr = adata.layers["G1"].csr_data().2.as_ptr();
         let filtered = apply_site_filter(adata, &mask).unwrap();
         assert_eq!(filtered.n_vars, 3);
         assert_eq!(filtered.var_names.len(), 3);
+        assert_eq!(filtered.layers["G1"].csr_data().2.as_ptr(), values_ptr);
     }
 
     #[test]

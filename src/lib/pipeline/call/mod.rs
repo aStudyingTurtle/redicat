@@ -26,10 +26,12 @@ pub mod reference_genome;
 pub mod validation;
 
 // Re-export main types
+#[allow(deprecated)]
+pub use editing_analysis::calculate_cei;
 pub use anndata_ops::AnnDataContainer;
 pub use editing::{load_rediportal_parallel, EditingType};
 pub use editing_analysis::{
-    annotate_variants_pipeline, calculate_cei, calculate_ref_alt_matrices,
+    annotate_variants_pipeline, calculate_scei, calculate_ref_alt_matrices,
     calculate_site_mismatch_stats,
 };
 pub use reference_genome::ReferenceGenome;

@@ -1,0 +1,20 @@
+# GPU validation extension; pinned to the already functioning local CUDA 13 stack.
+-r requirements-model-validation.txt
+jax[cuda13]==0.11.1
+jax-cuda13-pjrt==0.11.1
+jax-cuda13-plugin==0.11.1
+nvidia-cublas==13.4.0.1
+nvidia-cuda-cccl==13.3.3.4.1
+nvidia-cuda-crt==13.3.73
+nvidia-cuda-cupti==13.2.75
+nvidia-cuda-nvcc==13.3.73
+nvidia-cuda-nvrtc==13.2.78
+nvidia-cuda-runtime==13.2.75
+nvidia-cudnn-cu13==9.24.0.43
+nvidia-cufft==12.2.0.46
+nvidia-cusolver==12.2.0.1
+nvidia-cusparse==12.7.10.1
+nvidia-nccl-cu13==2.30.7
+nvidia-nvjitlink==13.3.33
+nvidia-nvshmem-cu13==3.4.5
+nvidia-nvvm==13.3.73

@@ -133,8 +133,9 @@ pub fn decode_umi_into(record: &Record, tag: &[u8], buf: &mut String) -> Result<
 /// Retrieve the canonical base at the requested query position.
 pub fn decode_base(record: &Record, qpos: Option<usize>) -> Result<char> {
     let qpos = qpos.ok_or_else(|| anyhow!("Invalid query position"))?;
-    let seq = record.seq();
-    let base = seq.as_bytes()[qpos];
+    // Index the packed BAM sequence directly: as_bytes() decodes and allocates
+    // the entire read even though the pileup only needs one base.
+    let base = record.seq()[qpos];
 
     Ok(match base {
         b'A' | b'a' => 'A',
@@ -491,6 +492,26 @@ mod tests {
     }
 
     #[test]
+    fn decode_base_matches_full_sequence_decoding() -> Result<()> {
+        // Odd and even indices exercise both halves of the packed BAM byte.
+        let sequence = b"ACGTN=MRWSYKVHDBACGT";
+        let mut record = bam::Record::new();
+        record.set(b"read", None, sequence, &vec![30; sequence.len()]);
+        for (qpos, decoded) in record.seq().as_bytes().into_iter().enumerate() {
+            let expected = match decoded {
+                b'A' => 'A',
+                b'C' => 'C',
+                b'G' => 'G',
+                b'T' => 'T',
+                _ => 'N',
+            };
+            assert_eq!(decode_base(&record, Some(qpos))?, expected);
+        }
+        assert!(decode_base(&record, None).is_err());
+        Ok(())
+    }
+
+    #[test]
     fn encode_and_apply_calls_work_for_stranded_and_unstranded() {
         let mut stranded_counts = StrandBaseCounts::default();
         let mut unstranded_counts = StrandBaseCounts::default();
@@ -516,7 +537,11 @@ mod tests {
 
     #[test]
     fn process_position_chr22_matches_manual_consensus() -> Result<()> {
-        let bam_path = Path::new("test/chr22.bam");
+        let bam_path = if Path::new("test/chr22.bam").exists() {
+            Path::new("test/chr22.bam")
+        } else {
+            Path::new("chr22.bam")
+        };
         if !bam_path.exists() {
             return Ok(());
         }
@@ -534,9 +559,7 @@ mod tests {
         };
 
         let barcodes = collect_barcodes_at_pos(bam_path, chrom, pos, &config.cell_barcode_tag)?;
-        if barcodes.is_empty() {
-            return Ok(());
-        }
+        assert!(!barcodes.is_empty(), "fixture must contain barcoded reads at the test site");
 
         let barcode_processor = Arc::new(BarcodeProcessor::from_vec(barcodes));
         let processor = BamProcessor::new(config.clone(), Arc::clone(&barcode_processor));
@@ -544,6 +567,7 @@ mod tests {
         let observed = processor.process_position(bam_path, chrom, pos)?;
         let expected = manual_consensus(bam_path, chrom, pos, &config, &barcode_processor)?;
 
+        assert!(!expected.is_empty(), "fixture must yield nonzero UMI counts");
         assert_eq!(observed.pos, pos);
         assert_eq!(observed.counts.len(), expected.len());
 

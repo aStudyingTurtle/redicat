@@ -9,11 +9,11 @@ pub struct Bam2MtxArgs {
     #[structopt(short, long, parse(from_os_str))]
     pub bam: PathBuf,
 
-    /// Optional TSV file with genomic positions (CHR/POS). Can be auto-generated via `--two-pass`.
+    /// Optional plain or gzip bulk TSV manifest. Can be auto-generated via `--two-pass`.
     #[structopt(long, parse(from_os_str))]
     pub tsv: Option<PathBuf>,
 
-    /// Path to the cell barcode whitelist file.
+    /// Cell barcode whitelist, plain or gzip.
     #[structopt(long, parse(from_os_str))]
     pub barcodes: PathBuf,
 
@@ -53,10 +53,6 @@ pub struct Bam2MtxArgs {
     #[structopt(long, default_value = "CB")]
     pub cb_tag: String,
 
-    /// Path to reference FASTA file (required for CRAM files).
-    #[structopt(long, parse(from_os_str), short = "r")]
-    pub reference: Option<PathBuf>,
-
     /// Chunk size for parallel processing (weight budget for normal positions). Default: 100_000
     #[structopt(long, default_value = "100000", short = "c")]
     pub chunksize: u32,
@@ -65,10 +61,6 @@ pub struct Bam2MtxArgs {
     /// Default: 2
     #[structopt(long = "chunk-size-max-depth", default_value = "2")]
     pub chunk_size_max_depth: u32,
-
-    /// Matrix density estimate used to pre-size sparse buffers.
-    #[structopt(long, default_value = "0.005")]
-    pub matrix_density: f64,
 
     /// Include all contigs from the BAM header instead of restricting to canonical chromosomes.
     #[structopt(long = "allcontigs", short = "A")]

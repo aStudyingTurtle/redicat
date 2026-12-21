@@ -198,7 +198,11 @@ mod tests {
 
     #[test]
     fn test_process_region_chr22_smoke() {
-        let bam = PathBuf::from("test/chr22.bam");
+        let bam = if std::path::Path::new("test/chr22.bam").exists() {
+            PathBuf::from("test/chr22.bam")
+        } else {
+            PathBuf::from("chr22.bam")
+        };
         if !bam.exists() {
             log::info!("Skipping chr22 smoke test – fixture missing");
             return;

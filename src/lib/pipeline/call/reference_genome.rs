@@ -8,6 +8,28 @@ use rayon::prelude::*;
 use std::collections::HashMap;
 use std::sync::Arc;
 
+const MAX_REFERENCE_WINDOW: u64 = 1024 * 1024;
+const MAX_REFERENCE_GAP: u64 = 4096;
+
+// Positions must be sorted. Nearby queries share one fetch, but distant sites
+// never cause a chromosome-sized temporary sequence allocation.
+fn reference_window_end(group: &[(usize, u64)], start: usize) -> usize {
+    let mut end = start + 1;
+    while end < group.len()
+        && group[end].1 - group[start].1 < MAX_REFERENCE_WINDOW
+        && group[end].1 - group[end - 1].1 <= MAX_REFERENCE_GAP
+    {
+        end += 1;
+    }
+    end
+}
+
+fn normalize_base(base: u8) -> char {
+    match base.to_ascii_uppercase() {
+        b'A' => 'A', b'T' => 'T', b'G' => 'G', b'C' => 'C', _ => 'N',
+    }
+}
+
 /// Thread-safe reference genome accessor with caching
 pub struct ReferenceGenome {
     reader: parking_lot::Mutex<IndexedReader<std::fs::File>>,
@@ -148,7 +170,10 @@ impl ReferenceGenome {
     /// Cache a base with size management
     fn cache_base(&self, position: String, base: char) {
         let mut cache = self.cache.write();
+        self.insert_cached_base(&mut cache, position, base);
+    }
 
+    fn insert_cached_base(&self, cache: &mut HashMap<String, char>, position: String, base: char) {
         // Simple cache size management - remove oldest entries if at limit
         if cache.len() >= self.cache_size_limit {
             // Remove 10% of entries to make room
@@ -162,84 +187,62 @@ impl ReferenceGenome {
         cache.insert(position, base);
     }
 
-    /// Get reference bases for multiple genomic positions by batching reads per chromosome.
-    ///
-    /// Groups positions by chromosome, fetches each chromosome's relevant region
-    /// once (single Mutex acquisition per chromosome), then maps positions to bases
-    /// via direct array indexing. This dramatically reduces Mutex contention compared
-    /// to per-position fetch calls.
+    /// Fetch reference bases in bounded windows, restoring the input order.
+    /// Fetched sequence spans are at most 1 MiB; nearby positions share a reader lock
+    /// and cache insertions share a cache lock per window.
     pub fn get_multiple_refs_batched(&self, positions: &[String]) -> Result<Vec<char>> {
         if positions.is_empty() {
             return Ok(Vec::new());
         }
 
         // Parse all positions into (chrom, 1-based pos) and collect by chromosome
-        let mut chrom_groups: HashMap<String, Vec<(usize, u64)>> = HashMap::new();
+        let mut chrom_groups: HashMap<&str, Vec<(usize, u64)>> = HashMap::new();
         let mut results = vec!['N'; positions.len()];
 
         for (idx, pos_str) in positions.iter().enumerate() {
-            let parts: Vec<&str> = pos_str.split(':').collect();
-            if parts.len() != 2 {
-                continue;
-            }
-            let chrom = parts[0].to_string();
-            if let Ok(p) = parts[1].parse::<u64>() {
+            let Some((chrom, position)) = pos_str.split_once(':') else { continue };
+            if let Ok(p) = position.parse::<u64>() {
                 if p > 0 {
                     chrom_groups.entry(chrom).or_default().push((idx, p));
                 }
             }
         }
 
-        // Process each chromosome: fetch the region [min, max] once
-        for (chrom, group) in &chrom_groups {
+        let mut seq = Vec::new();
+        for (chrom, mut group) in chrom_groups {
             if !self.sequences.iter().any(|s| s == chrom) {
                 continue;
             }
-
-            let min_pos = group.iter().map(|&(_, p)| p).min().unwrap();
-            let max_pos = group.iter().map(|&(_, p)| p).max().unwrap();
-
-            // Fetch the region [min_pos-1, max_pos) (0-based half-open for bio crate)
-            let mut seq = Vec::new();
-            {
-                let mut reader = self.reader.lock();
-                if reader.fetch(chrom, min_pos - 1, max_pos).is_ok() {
-                    let _ = reader.read(&mut seq);
+            group.sort_unstable_by_key(|&(_, pos)| pos);
+            let mut start = 0;
+            while start < group.len() {
+                let end = reference_window_end(&group, start);
+                let window = &group[start..end];
+                let min_pos = window[0].1;
+                let max_pos = window.last().unwrap().1;
+                seq.clear();
+                {
+                    let mut reader = self.reader.lock();
+                    if reader.fetch(chrom, min_pos - 1, max_pos).is_ok() {
+                        let _ = reader.read(&mut seq);
+                    }
                 }
-            }
-
-            if seq.is_empty() {
-                // Batch fetch failed (e.g. range exceeds chromosome length).
-                // Fall back to per-position fetches for this chromosome.
-                for &(result_idx, pos) in group {
-                    results[result_idx] = self.fetch_base_from_file(chrom, pos).unwrap_or('N');
+                if seq.is_empty() {
+                    // Preserve per-position fallback for invalid ranges.
+                    for &(idx, pos) in window {
+                        results[idx] = self.fetch_base_from_file(chrom, pos).unwrap_or('N');
+                    }
+                } else {
+                    let mut cache = self.cache.write();
+                    for &(idx, pos) in window {
+                        if let Some(&base) = seq.get((pos - min_pos) as usize) {
+                            let base = normalize_base(base);
+                            results[idx] = base;
+                            self.insert_cached_base(&mut cache, format!("{}:{}", chrom, pos), base);
+                        }
+                    }
                 }
-                continue;
-            }
-
-            // Map each position to its base via direct offset
-            for &(result_idx, pos) in group {
-                let offset = (pos - min_pos) as usize;
-                if offset < seq.len() {
-                    let base_char = (seq[offset] as char).to_ascii_uppercase();
-                    results[result_idx] = match base_char {
-                        'A' | 'T' | 'C' | 'G' => base_char,
-                        _ => 'N',
-                    };
-                }
-            }
-
-            // Cache the fetched bases
-            for &(_, pos) in group {
-                let offset = (pos - min_pos) as usize;
-                if offset < seq.len() {
-                    let base_char = (seq[offset] as char).to_ascii_uppercase();
-                    let base = match base_char {
-                        'A' | 'T' | 'C' | 'G' => base_char,
-                        _ => 'N',
-                    };
-                    self.cache_base(format!("{}:{}", chrom, pos), base);
-                }
+                start = end;
             }
         }
 
@@ -383,6 +386,42 @@ impl ReferenceGenome {
 mod tests {
     use super::ReferenceGenome;
     use tempfile::tempdir;
+
+    #[test]
+    fn reference_windows_bound_span_and_sparse_gaps() {
+        use super::{reference_window_end, MAX_REFERENCE_WINDOW};
+        let group: Vec<_> = (1..=MAX_REFERENCE_WINDOW + 2).step_by(1024)
+            .enumerate().map(|(idx, pos)| (idx, pos)).collect();
+        let end = reference_window_end(&group, 0);
+        assert!(group[end - 1].1 - group[0].1 < MAX_REFERENCE_WINDOW);
+        assert!(end < group.len());
+        assert_eq!(reference_window_end(&[(0, 1), (1, 1), (2, 4097), (3, 20_000)], 0), 3);
+    }
+
+    #[test]
+    fn bounded_fetch_matches_serial_across_fasta_lines_and_windows() {
+        let dir = tempdir().unwrap();
+        let fasta = dir.path().join("windows.fa");
+        let mut file = std::fs::File::create(&fasta).unwrap();
+        use std::io::Write;
+        writeln!(file, ">chr1").unwrap();
+        let line = b"aTcGnRYN".repeat(10);
+        for _ in 0..15_000 { file.write_all(&line).unwrap(); file.write_all(b"\n").unwrap(); }
+        drop(file);
+        std::fs::write(fasta.with_extension("fa.fai"), b"chr1\t1200000\t6\t80\t81\n").unwrap();
+        let rg = ReferenceGenome::new(fasta.to_str().unwrap()).unwrap();
+        let mut positions: Vec<String> = (1..=1_060_000).step_by(1024)
+            .map(|pos| format!("chr1:{}", pos)).collect();
+        for pos in [1, 80, 81, 4096, 4097, 1_199_999, 1_200_000, 1_200_001, u64::MAX] {
+            positions.push(format!("chr1:{}", pos));
+        }
+        positions.extend(["chr1:1", "chr1:0", "chr1:-1", "chr1:1:2", "chrX:1", "bad"]
+            .iter().map(|s| s.to_string()));
+        positions.reverse();
+        let serial: Vec<_> = positions.iter().map(|p| rg.get_ref_of_pos(p).unwrap()).collect();
+        rg.clear_cache();
+        assert_eq!(rg.get_multiple_refs_batched(&positions).unwrap(), serial);
+    }
 
     fn create_indexed_fasta() -> std::path::PathBuf {
         let dir = tempdir().unwrap();

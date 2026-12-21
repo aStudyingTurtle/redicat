@@ -2,10 +2,11 @@
 //!
 //! Run with: `cargo bench --bench bam2mtx_bench`
 
-use criterion::{criterion_group, criterion_main, BenchmarkId, Criterion, Throughput};
+use criterion::{criterion_group, criterion_main, BatchSize, BenchmarkId, Criterion, Throughput};
 use redicat_lib::bam2mtx::barcode::BarcodeProcessor;
-use redicat_lib::bam2mtx::processor::{BaseCounts, PositionData, StrandBaseCounts};
+use redicat_lib::bam2mtx::processor::{decode_base, BaseCounts, PositionData, StrandBaseCounts};
 use rustc_hash::FxHashMap;
+use std::hint::black_box;
 use std::sync::Arc;
 
 /// Build a synthetic batch of PositionData records.
@@ -62,6 +63,7 @@ use redicat_lib::bam2mtx::anndata_output::{AnnDataConfig, AnnDataConverter};
 
 fn bench_streaming_ingest_and_finalize(c: &mut Criterion) {
     let mut group = c.benchmark_group("streaming_ingest");
+    group.sample_size(10);
 
     for &n_positions in &[1_000, 10_000, 50_000] {
         let n_cells = 5_000;
@@ -71,55 +73,61 @@ fn bench_streaming_ingest_and_finalize(c: &mut Criterion) {
         let nnz_estimate = n_positions * cells_per_pos * 4; // approx triplets
 
         group.throughput(Throughput::Elements(nnz_estimate as u64));
+        for (strategy, threshold) in [("in_memory", usize::MAX), ("spill", 100_000)] {
+            group.bench_with_input(BenchmarkId::new(strategy, n_positions), &data, |b, data| {
+                // Input cloning is setup, not ingestion. The measured work
+                // includes the channel, sparse assembly, and H5AD writing.
+                b.iter_batched(
+                    || data.chunks(500).map(|chunk| chunk.to_vec()).collect::<Vec<_>>(),
+                    |batches| {
+                        let (tx, rx) = crossbeam_channel::bounded(4);
+                        let bp2 = Arc::clone(&bp);
+                        let cn2 = Arc::clone(&cn);
+                        let cfg2 = AnnDataConfig {
+                            stranded: true,
+                            compression: None,
+                            threads: 4,
+                            chunk_size: 500,
+                            batch_size: 500,
+                            total_positions: n_positions,
+                            triplet_spill_nnz: threshold,
+                        };
+                        let handle = std::thread::spawn(move || {
+                            let conv = AnnDataConverter::new(cfg2, bp2, cn2);
+                            let tmp = tempfile::NamedTempFile::new().unwrap();
+                            let tmp_path = tmp.path().to_path_buf();
+                            let _adata = conv.convert_streaming_channel(rx, &tmp_path).unwrap();
+                        });
+                        for chunk in batches {
+                            tx.send(redicat_lib::bam2mtx::anndata_output::BuilderMsg::Batch(chunk))
+                                .unwrap();
+                        }
+                        tx.send(redicat_lib::bam2mtx::anndata_output::BuilderMsg::Done).unwrap();
+                        drop(tx);
+                        handle.join().unwrap();
+                    },
+                    BatchSize::LargeInput,
+                );
+            });
+        }
+    }
+    group.finish();
+}
+
+fn bench_base_decoding(c: &mut Criterion) {
+    let mut group = c.benchmark_group("base_decoding");
+    for read_len in [75, 150, 300] {
+        let mut record = rust_htslib::bam::Record::new();
+        record.set(b"read", None, &vec![b'A'; read_len], &vec![30; read_len]);
         group.bench_with_input(
-            BenchmarkId::new("positions", n_positions),
-            &data,
-            |b, data| {
+            BenchmarkId::new("full_sequence", read_len), &record, |b, record| {
+                b.iter(|| black_box(black_box(record).seq().as_bytes()[black_box(read_len / 2)]));
+            },
+        );
+        group.bench_with_input(
+            BenchmarkId::new("single_base", read_len), &record, |b, record| {
                 b.iter(|| {
-                    let config = AnnDataConfig {
-                        stranded: true,
-                        compression: None,
-                        threads: 4,
-                        chunk_size: 500,
-                        matrix_density: 0.01,
-                        batch_size: 500,
-                        total_positions: n_positions,
-                        triplet_spill_nnz: 100_000,
-                    };
-                    let _converter = AnnDataConverter::new(
-                        config,
-                        Arc::clone(&bp),
-                        Arc::clone(&cn),
-                    );
-                    // Use the channel-based streaming API with a sync channel.
-                    let (tx, rx) = crossbeam_channel::bounded(4);
-                    let bp2 = Arc::clone(&bp);
-                    let cn2 = Arc::clone(&cn);
-                    let cfg2 = AnnDataConfig {
-                        stranded: true,
-                        compression: None,
-                        threads: 4,
-                        chunk_size: 500,
-                        matrix_density: 0.01,
-                        batch_size: 500,
-                        total_positions: n_positions,
-                        triplet_spill_nnz: 100_000,
-                    };
-                    let handle = std::thread::spawn(move || {
-                        let conv = AnnDataConverter::new(cfg2, bp2, cn2);
-                        let tmp = tempfile::NamedTempFile::new().unwrap();
-                        let tmp_path = tmp.path().to_path_buf();
-                        let _adata = conv.convert_streaming_channel(rx, &tmp_path).unwrap();
-                    });
-                    // Feed data
-                    for chunk in data.chunks(500) {
-                        let _ = tx.send(redicat_lib::bam2mtx::anndata_output::BuilderMsg::Batch(
-                            chunk.to_vec(),
-                        ));
-                    }
-                    let _ = tx.send(redicat_lib::bam2mtx::anndata_output::BuilderMsg::Done);
-                    drop(tx);
-                    handle.join().unwrap();
+                    black_box(decode_base(black_box(record), Some(black_box(read_len / 2))).unwrap())
                 });
             },
         );
@@ -127,5 +135,9 @@ fn bench_streaming_ingest_and_finalize(c: &mut Criterion) {
     group.finish();
 }
 
-criterion_group!(benches, bench_streaming_ingest_and_finalize);
+criterion_group!(
+    benches,
+    bench_base_decoding,
+    bench_streaming_ingest_and_finalize
+);
 criterion_main!(benches);

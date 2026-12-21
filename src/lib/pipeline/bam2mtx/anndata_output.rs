@@ -51,8 +51,6 @@ pub struct AnnDataConfig {
     pub threads: usize,
     /// Hint for chunk size when aggregating positions.
     pub chunk_size: usize,
-    /// Expected matrix density (retained for CLI compatibility).
-    pub matrix_density: f64,
     /// Preferred batch size for IO flushing (retained for CLI compatibility).
     pub batch_size: usize,
     /// Upper bound on in-memory triplets before spilling to disk.
@@ -68,7 +66,6 @@ impl Default for AnnDataConfig {
             compression: Some("gzip".to_string()),
             threads: num_cpus::get(),
             chunk_size: 15_000,
-            matrix_density: 0.005,
             batch_size: 2_500,
             triplet_spill_nnz: 500_000,
             total_positions: 0,
@@ -280,11 +277,6 @@ impl AnnDataConverter {
 
         Ok(adata)
     }
-
-    /// Historical compatibility hook retained for API stability.
-    pub fn write_to_file(&self, _adata: &AnnData<H5>, _output_path: &Path) -> Result<()> {
-        Ok(())
-    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -435,7 +427,7 @@ struct TripletStream {
     runs: Vec<RunState>,
     heap: BinaryHeap<Reverse<HeapEntry>>,
     /// Memory-mapped view of the spill file, kept alive for the stream's lifetime.
-    _mmap: memmap2::Mmap,
+    _mmap: Option<memmap2::Mmap>,
 }
 
 struct RunState {
@@ -502,6 +494,16 @@ impl TripletStream {
     fn new(spool: &TripletSpool) -> Result<Self> {
         use memmap2::Mmap;
 
+        // Empty layers have no spill contents to map (mmap of an empty file
+        // fails on Unix). They still need to produce a correctly shaped CSR.
+        if spool.total == 0 {
+            return Ok(Self {
+                runs: Vec::new(),
+                heap: BinaryHeap::new(),
+                _mmap: None,
+            });
+        }
+
         // Flush to ensure all bytes are visible, then mmap the file once.
         let mmap = unsafe { Mmap::map(&*spool.reader) }
             .context("failed to mmap spill file")?;
@@ -532,7 +534,7 @@ impl TripletStream {
             }
         }
 
-        Ok(Self { runs, heap, _mmap: mmap })
+        Ok(Self { runs, heap, _mmap: Some(mmap) })
     }
 
     fn next(&mut self) -> Result<Option<Triplet>> {
@@ -676,8 +678,6 @@ impl StreamingMatrixBuilder {
     }
 
     fn finalize(mut self) -> Result<StreamingAnnDataParts> {
-        self.flush_triplets()?;
-
         // Use SmallVec for typically small collections (most experiments have < 10k cells observed)
         // This avoids heap allocation for the common case while supporting larger datasets
         let observed_ids: Vec<u32> = self
@@ -854,21 +854,31 @@ fn materialize_layers(
     n_rows: usize,
     n_cols: usize,
 ) -> Result<Vec<CsrMatrix<u32>>> {
-    // Flush remaining triplet buffers into their spools (cheap sequential I/O).
-    for (buffer, spool) in buffers.iter_mut().zip(spools.iter_mut()) {
-        if !buffer.is_empty() {
-            spool.append_from_buffer(buffer)?;
-        }
-    }
-
-    // Build CSR matrices in parallel — each spool has its own temp file and
-    // will get an independent mmap, so there is no contention.
+    // Layers that have never spilled can be sorted and assembled directly in
+    // memory. Only append the tail to disk when there are existing sorted runs
+    // to merge. Each layer owns its buffer and file, so assembly is independent.
     let layers: Result<Vec<_>> = spools
         .par_iter_mut()
+        .zip(buffers.par_iter_mut())
         .enumerate()
-        .map(|(layer_idx, spool)| {
-            let mut stream = spool.stream()?;
-            let matrix = stream_to_csr(&mut stream, cell_remap, n_rows, n_cols)?;
+        .map(|(layer_idx, (spool, buffer))| {
+            let matrix = if spool.total == 0 {
+                let mut triplets = std::mem::take(buffer);
+                triplets.retain_mut(|triplet| {
+                    match cell_remap.get(triplet.row as usize).and_then(|row| *row) {
+                        Some(row) if (row as usize) < n_rows && (triplet.col as usize) < n_cols => {
+                            triplet.row = row;
+                            true
+                        }
+                        _ => false,
+                    }
+                });
+                triplets_to_csr(triplets, n_rows, n_cols)?
+            } else {
+                spool.append_from_buffer(buffer)?;
+                let mut stream = spool.stream()?;
+                stream_to_csr(&mut stream, cell_remap, n_rows, n_cols)?
+            };
             info!("Layer {} assembled with {} nnz", layer_idx, matrix.nnz());
             Ok(matrix)
         })
@@ -1245,25 +1255,28 @@ fn triplets_to_csr(
         triplets.par_sort_unstable();
     }
 
-    let mut merged: Vec<Triplet> = Vec::with_capacity(triplets.len());
-    let mut iter = triplets.into_iter();
-    if let Some(mut current) = iter.next() {
-        for entry in iter {
-            if current.row == entry.row && current.col == entry.col {
-                current.value = current.value.saturating_add(entry.value);
-            } else {
-                merged.push(current);
-                current = entry;
-            }
+    // Consolidate in place rather than keeping a second triplet-sized buffer.
+    let mut merged_len = 0;
+    for idx in 0..triplets.len() {
+        let current = triplets[idx];
+        if merged_len > 0
+            && triplets[merged_len - 1].row == current.row
+            && triplets[merged_len - 1].col == current.col
+        {
+            triplets[merged_len - 1].value =
+                triplets[merged_len - 1].value.saturating_add(current.value);
+        } else {
+            triplets[merged_len] = current;
+            merged_len += 1;
         }
-        merged.push(current);
     }
+    triplets.truncate(merged_len);
 
-    let mut column_indices: Vec<usize> = Vec::with_capacity(merged.len());
-    let mut values: Vec<u32> = Vec::with_capacity(merged.len());
+    let mut column_indices: Vec<usize> = Vec::with_capacity(merged_len);
+    let mut values: Vec<u32> = Vec::with_capacity(merged_len);
     let mut row_counts = vec![0usize; n_rows];
 
-    for triplet in merged.into_iter() {
+    for triplet in triplets.into_iter() {
         let row = triplet.row as usize;
         let col = triplet.col as usize;
         if row >= n_rows || col >= n_cols {
@@ -2008,6 +2021,121 @@ mod tests {
         assert_eq!(layers[1].nnz(), 0);
         assert_eq!(layers[2].nnz(), 1);
         assert_eq!(layers[3].nnz(), 0);
+        // No layer had spilled, so finalization must not write any triplets.
+        assert!(spools.iter().all(|spool| spool.total == 0));
+        assert!(spools.iter().all(|spool| spool.reader.metadata().unwrap().len() == 0));
+        Ok(())
+    }
+
+    #[test]
+    fn streaming_in_memory_and_spilled_layers_match() -> Result<()> {
+        let barcodes = Arc::new(BarcodeProcessor::from_vec(vec![
+            "C0".to_string(), "unused".to_string(), "C2".to_string(),
+        ]));
+        let contigs = Arc::new(vec!["chr1".to_string()]);
+        let data = vec![
+            position(0, 20, vec![
+                (2, make_counts((u32::MAX, 0, 2, 0), (0, 3, 0, 0))),
+            ]),
+            position(0, 10, vec![
+                (0, make_counts((1, 0, 0, 0), (0, 0, 5, 0))),
+                (99, make_counts((99, 0, 0, 0), (0, 0, 0, 0))),
+            ]),
+            // Duplicate coordinates merge with saturating arithmetic on both paths.
+            position(0, 20, vec![
+                (2, make_counts((1, 0, 0, 0), (0, 0, 0, 7))),
+            ]),
+        ];
+        for stranded in [false, true] {
+            let build = |threshold| -> Result<StreamingAnnDataParts> {
+                let mut config = AnnDataConfig::default();
+                config.stranded = stranded;
+                config.threads = 2;
+                config.triplet_spill_nnz = threshold;
+                let mut builder = StreamingMatrixBuilder::new(
+                    config, Arc::clone(&barcodes), Arc::clone(&contigs),
+                )?;
+                for record in data.clone() {
+                    builder.ingest(record)?;
+                }
+                builder.finalize()
+            };
+            let memory = build(usize::MAX)?;
+            // At threshold 4, C only appears in the unspilled final tail,
+            // while A must merge that tail with existing disk runs.
+            for threshold in [1, 4] {
+                let spilled = build(threshold)?;
+                assert_eq!(memory.cell_names, spilled.cell_names);
+                assert_eq!(memory.position_names, spilled.position_names);
+                for (left, right) in memory.forward_layers.iter().chain(&memory.reverse_layers)
+                    .zip(spilled.forward_layers.iter().chain(&spilled.reverse_layers))
+                {
+                    assert_eq!(left, right);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn real_bam_in_memory_and_spill_h5ad_are_identical() -> Result<()> {
+        use crate::pipeline::bam2mtx::processor::{
+            decode_cell_barcode, BamProcessor, BamProcessorConfig,
+        };
+        use crate::pipeline::call::anndata_ops::read_anndata_h5ad;
+        use rust_htslib::bam::{self, Read};
+        use std::collections::BTreeSet;
+
+        let bam_path = if Path::new("test/chr22.bam").exists() {
+            Path::new("test/chr22.bam")
+        } else {
+            Path::new("chr22.bam")
+        };
+        if !bam_path.exists() {
+            return Ok(());
+        }
+        let mut reader = bam::IndexedReader::from_path(bam_path)?;
+        let tid = reader.header().tid(b"chr22").context("missing chr22 in fixture")?;
+        let contigs = Arc::new((0..reader.header().target_count()).map(|idx| {
+            String::from_utf8_lossy(reader.header().tid2name(idx)).into_owned()
+        }).collect());
+        reader.fetch((tid, 50_783_249u32, 50_783_313u32))?;
+        let mut barcodes = BTreeSet::new();
+        for record in reader.records() {
+            if let Some(barcode) = decode_cell_barcode(&record?, b"CB")? {
+                barcodes.insert(barcode);
+            }
+        }
+        assert!(!barcodes.is_empty(), "real fixture must exercise barcoded data");
+        let barcodes = Arc::new(BarcodeProcessor::from_vec(barcodes.into_iter().collect()));
+        let processor = BamProcessor::new(BamProcessorConfig::default(), Arc::clone(&barcodes));
+        let mut data = Vec::new();
+        for pos in 50_783_250..50_783_314 {
+            data.push(processor.process_position(bam_path, "chr22", pos)?);
+        }
+        assert!(data.iter().any(|position| !position.counts.is_empty()));
+        let directory = tempfile::tempdir()?;
+        let mut outputs = Vec::new();
+        for (name, threshold) in [("memory", usize::MAX), ("spill", 256)] {
+            let config = AnnDataConfig {
+                threads: 2,
+                triplet_spill_nnz: threshold,
+                ..AnnDataConfig::default()
+            };
+            let converter = AnnDataConverter::new(config, Arc::clone(&barcodes), Arc::clone(&contigs));
+            let path = directory.path().join(format!("{}.h5ad", name));
+            drop(converter.convert(&data, &path)?);
+            outputs.push(read_anndata_h5ad(path.to_str().unwrap())?);
+        }
+        let memory = &outputs[0];
+        let spilled = &outputs[1];
+        assert_eq!(memory.n_vars, 64);
+        assert!(memory.n_obs > 0);
+        assert_eq!(memory.obs_names, spilled.obs_names);
+        assert_eq!(memory.var_names, spilled.var_names);
+        assert_eq!(memory.layers.len(), 8);
+        assert_eq!(memory.layers, spilled.layers);
+        assert_eq!(memory.x, spilled.x);
         Ok(())
     }
 
@@ -2060,7 +2188,6 @@ mod tests {
         assert!(config.stranded);
         assert_eq!(config.compression, Some("gzip".to_string()));
         assert_eq!(config.chunk_size, 15_000);
-        assert_eq!(config.matrix_density, 0.005);
         assert_eq!(config.batch_size, 2_500);
         assert_eq!(config.triplet_spill_nnz, 500_000);
         assert_eq!(config.total_positions, 0);

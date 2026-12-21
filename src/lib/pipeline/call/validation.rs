@@ -26,7 +26,6 @@ use std::path::Path;
 /// * `min_edited_threshold` - Minimum threshold for edited mismatches (0.0 to 1.0)
 /// * `min_ref_threshold` - Minimum threshold for reference mismatches (0.0 to 1.0)
 /// * `min_coverage` - Minimum coverage threshold
-/// * `chunk_size` - Size of data chunks for processing
 /// * `num_threads` - Number of threads to use for parallel processing
 pub struct ValidationConfig {
     /// Maximum threshold for other mismatches (0.0 to 1.0)
@@ -37,8 +36,6 @@ pub struct ValidationConfig {
     pub min_ref_threshold: f64,
     /// Minimum coverage threshold
     pub min_coverage: u16,
-    /// Size of data chunks for processing
-    pub chunk_size: usize,
     /// Number of threads to use for parallel processing
     pub num_threads: usize,
 }
@@ -59,7 +56,6 @@ impl ValidationConfig {
     /// Returns an error if:
     /// - Any threshold parameter is not between 0.0 and 1.0
     /// - min_coverage is 0
-    /// - chunk_size is 0
     /// - num_threads is 0
     ///
     /// # Example
@@ -72,7 +68,6 @@ impl ValidationConfig {
     ///     min_edited_threshold: 0.01,
     ///     min_ref_threshold: 0.01,
     ///     min_coverage: 5,
-    ///     chunk_size: 1000,
     ///     num_threads: 8,
     /// };
     /// config.validate().unwrap();
@@ -86,19 +81,6 @@ impl ValidationConfig {
             return Err(RedicatError::InvalidInput(
                 "min_coverage must be greater than 0".to_string(),
             ));
-        }
-
-        if self.chunk_size == 0 {
-            return Err(RedicatError::InvalidInput(
-                "chunk_size must be greater than 0".to_string(),
-            ));
-        }
-
-        if self.chunk_size > 100_000 {
-            log::warn!(
-                "Large chunk_size ({}) may cause memory issues",
-                self.chunk_size
-            );
         }
 
         if self.num_threads == 0 {
@@ -333,7 +315,6 @@ mod tests {
             min_edited_threshold: 0.05,
             min_ref_threshold: 0.1,
             min_coverage: 5,
-            chunk_size: 1000,
             num_threads: 2,
         }
     }
@@ -359,11 +340,6 @@ mod tests {
         cfg.min_coverage = 0;
         let err = cfg.validate().unwrap_err();
         assert!(format!("{}", err).contains("min_coverage must be greater than 0"));
-
-        let mut cfg = valid_config();
-        cfg.chunk_size = 0;
-        let err = cfg.validate().unwrap_err();
-        assert!(format!("{}", err).contains("chunk_size must be greater than 0"));
 
         let mut cfg = valid_config();
         cfg.num_threads = 0;

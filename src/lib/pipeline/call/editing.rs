@@ -8,11 +8,9 @@
 
 use crate::core::error::{RedicatError, Result};
 use log::{info, warn};
-use rayon::prelude::*;
 use std::collections::HashSet;
 use std::fmt;
-use std::fs::File;
-use std::io::{BufRead, BufReader};
+use std::io::BufRead;
 use std::str::FromStr;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -136,62 +134,31 @@ impl EditingType {
     }
 }
 
-/// Optimized REDIPortal loading with parallel processing and better memory management
+/// Stream the original header + first two columns format. Keep the spelling
+/// of POS (including leading zeroes) for exact legacy var_name matching.
 pub fn load_rediportal_parallel(path: &str) -> Result<HashSet<String>> {
     info!("Loading REDIPortal from: {}", path);
-
-    if !std::path::Path::new(path).exists() {
-        return Err(RedicatError::FileNotFound(format!(
-            "REDIPortal file not found: {}",
-            path
-        )));
+    let mut reader = open_whitelist(path)?;
+    let mut line = String::new();
+    if reader.read_line(&mut line)? == 0 {
+        return Err(RedicatError::EmptyData("REDIPortal file is empty".into()));
     }
-
-    let file = File::open(path).map_err(|e| {
-        RedicatError::FileNotFound(format!("Failed to open REDIPortal file {}: {}", path, e))
-    })?;
-
-    let reader: Box<dyn BufRead + Send> = if path.ends_with(".gz") {
-        Box::new(BufReader::new(flate2::read::GzDecoder::new(file)))
-    } else {
-        Box::new(BufReader::new(file))
-    };
-
-    let lines: Vec<String> = reader
-        .lines()
-        .collect::<std::result::Result<Vec<_>, _>>()
-        .map_err(RedicatError::Io)?;
-
-    if lines.is_empty() {
-        return Err(RedicatError::EmptyData(
-            "REDIPortal file is empty".to_string(),
-        ));
-    }
-
-    info!("Read {} lines from REDIPortal file", lines.len());
-
-    let editing_sites: HashSet<String> = lines
-        .par_iter()
-        .skip(1)
-        .filter_map(|line| {
-            let fields: Vec<&str> = line.split('\t').collect();
-
-            if fields.len() >= 2 {
-                match fields[1].parse::<u64>() {
-                    Ok(_pos) => {
-                        Some(format!("{}:{}", fields[0], fields[1]))
-                    }
-                    Err(_) => {
-                        warn!("Invalid position in line: {}", line);
-                        None
-                    }
-                }
-            } else {
-                warn!("Invalid line format (insufficient columns): {}", line);
-                None
+    let mut editing_sites = HashSet::new();
+    line.clear();
+    while reader.read_line(&mut line)? != 0 {
+        let row = line.strip_suffix('\n')
+            .map_or(line.as_str(), |s| s.strip_suffix('\r').unwrap_or(s));
+        let mut fields = row.split('\t');
+        let chr = fields.next().unwrap_or_default();
+        match fields.next() {
+            Some(pos) if pos.parse::<u64>().is_ok() => {
+                editing_sites.insert(format!("{}:{}", chr, pos));
             }
-        })
-        .collect();
+            Some(_) => warn!("Invalid position in line: {}", row),
+            None => warn!("Invalid line format (insufficient columns): {}", row),
+        }
+        line.clear();
+    }
 
     if editing_sites.is_empty() {
         return Err(RedicatError::EmptyData(
@@ -265,21 +232,20 @@ pub fn load_rediportal_with_filters(
     Ok(editing_sites)
 }
 
+fn open_whitelist(path: &str) -> Result<Box<dyn BufRead + Send>> {
+    crate::core::io::open_text(path).map_err(|e| match e.kind() {
+        std::io::ErrorKind::NotFound => RedicatError::FileNotFound(format!(
+            "REDIPortal file not found: {}", path
+        )),
+        _ => RedicatError::Io(e),
+    })
+}
+
 /// Validate REDIPortal file format without loading all data
 pub fn validate_rediportal_format(path: &str) -> Result<()> {
     info!("Validating REDIPortal file format: {}", path);
 
-    let file = File::open(path).map_err(|e| {
-        RedicatError::FileNotFound(format!("Failed to open REDIPortal file {}: {}", path, e))
-    })?;
-
-    let reader: Box<dyn BufRead> = if path.ends_with(".gz") {
-        Box::new(BufReader::new(flate2::read::GzDecoder::new(file)))
-    } else {
-        Box::new(BufReader::new(file))
-    };
-
-    let mut lines = reader.lines();
+    let mut lines = open_whitelist(path)?.lines();
 
     let header = lines
         .next()
@@ -515,6 +481,24 @@ mod tests {
         let gz_sites = load_rediportal_parallel(gz.to_str().unwrap()).unwrap();
         assert!(gz_sites.contains("chr22:50783283"));
         assert!(gz_sites.contains("chrX:12345"));
+    }
+
+    #[test]
+    fn legacy_multimember_whitelist_keeps_pos_spelling_and_skips_bad_rows() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("sites.tsv.bgzf");
+        let mut bytes = Vec::new();
+        for part in ["custom\theader\r\nchr1\t001\tpayload\r\n", "bad\n01\t2\nchr1\t001\n"] {
+            let mut gz = GzEncoder::new(&mut bytes, Compression::fast());
+            gz.write_all(part.as_bytes()).unwrap();
+            gz.finish().unwrap();
+        }
+        std::fs::write(&path, &bytes).unwrap();
+        let sites = load_rediportal_parallel(path.to_str().unwrap()).unwrap();
+        assert_eq!(sites, HashSet::from(["chr1:001".into(), "01:2".into()]));
+        bytes.pop();
+        std::fs::write(&path, &bytes).unwrap();
+        assert!(load_rediportal_parallel(path.to_str().unwrap()).is_err());
     }
 
     #[test]

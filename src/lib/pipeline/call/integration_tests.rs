@@ -1,7 +1,7 @@
 //! End-to-end integration tests for the `call` pipeline.
 //!
 //! These tests build realistic AnnDataContainer instances and run the full
-//! pipeline path (calculate_ref_alt_matrices → calculate_cei →
+//! pipeline path (calculate_ref_alt_matrices → calculate_scei →
 //! calculate_site_mismatch_stats) to produce a correctness oracle that must
 //! be maintained across all refactoring.
 
@@ -12,7 +12,7 @@ mod tests {
     use crate::pipeline::call::base_matrix::{calculate_coverage, count_base_levels, filter_sites_by_coverage};
     use crate::pipeline::call::editing::EditingType;
     use crate::pipeline::call::editing_analysis::{
-        calculate_cei, calculate_ref_alt_matrices, calculate_site_mismatch_stats,
+        calculate_scei, calculate_ref_alt_matrices, calculate_site_mismatch_stats,
     };
     use nalgebra_sparse::CsrMatrix;
     use polars::prelude::*;
@@ -146,18 +146,18 @@ mod tests {
         assert_eq!(x.nrows(), 4);
         assert_eq!(x.ncols(), 2);
 
-        // --- Step 2: calculate_cei ---
-        let adata = calculate_cei(adata).expect("CEI calculation failed");
-        let cei_col = adata.obs.column("CEI").expect("missing CEI");
-        let cei: Vec<f32> = cei_col.f32().unwrap().into_iter()
+        // --- Step 2: calculate_scei ---
+        let adata = calculate_scei(adata).expect("scEI calculation failed");
+        let scei_col = adata.obs.column("scEI").expect("missing scEI");
+        let scei: Vec<f32> = scei_col.f32().unwrap().into_iter()
             .map(|v| v.unwrap_or(0.0))
             .collect();
-        // cell0: alt = 10 + 7 = 17, ref = 40 + 45 = 85 → CEI = 17 / (85+17) = 17/102
-        let expected_cei_0 = 17.0 / 102.0;
-        assert!((cei[0] - expected_cei_0).abs() < 1e-4, "cell0 CEI: got {}, expected {}", cei[0], expected_cei_0);
-        // cell1: alt = 5 + 5 = 10, ref = 20 + 38 = 58 → CEI = 10/68
-        let expected_cei_1 = 10.0 / 68.0;
-        assert!((cei[1] - expected_cei_1).abs() < 1e-4, "cell1 CEI: got {}, expected {}", cei[1], expected_cei_1);
+        // cell0: alt = 10 + 7 = 17, ref = 40 + 45 = 85 → scEI = 17 / (85+17) = 17/102
+        let expected_scei_0 = 17.0 / 102.0;
+        assert!((scei[0] - expected_scei_0).abs() < 1e-4, "cell0 scEI: got {}, expected {}", scei[0], expected_scei_0);
+        // cell1: alt = 5 + 5 = 10, ref = 20 + 38 = 58 → scEI = 10/68
+        let expected_scei_1 = 10.0 / 68.0;
+        assert!((scei[1] - expected_scei_1).abs() < 1e-4, "cell1 scEI: got {}, expected {}", scei[1], expected_scei_1);
 
         // --- Step 3: calculate_site_mismatch_stats ---
         let adata = calculate_site_mismatch_stats(adata, 'A', 'G')
@@ -218,11 +218,11 @@ mod tests {
         assert_eq!(val(ref_layer, 0, 1), 60);
         assert_eq!(val(alt_layer, 0, 1), 8);
 
-        let adata = calculate_cei(adata).unwrap();
-        let cei: Vec<f32> = adata.obs.column("CEI").unwrap().f32().unwrap()
+        let adata = calculate_scei(adata).unwrap();
+        let scei: Vec<f32> = adata.obs.column("scEI").unwrap().f32().unwrap()
             .into_iter().map(|v| v.unwrap_or(0.0)).collect();
-        // c0: alt=5+8=13, ref=50+60=110 → CEI=13/123
-        assert!((cei[0] - 13.0/123.0).abs() < 1e-4);
+        // c0: alt=5+8=13, ref=50+60=110 → scEI=13/123
+        assert!((scei[0] - 13.0/123.0).abs() < 1e-4);
     }
 
     // ====================================================================
@@ -359,7 +359,7 @@ mod tests {
         assert_eq!(val(ref_layer, 0, 1), 90, "c0 site1 ref=G");
         assert_eq!(val(alt_layer, 0, 1), 12, "c0 site1 alt=A");
 
-        let adata = calculate_cei(adata).unwrap();
+        let adata = calculate_scei(adata).unwrap();
         let adata = calculate_site_mismatch_stats(adata, 'C', 'T').unwrap();
         let ct_ref = adata.var.column("CT_ref").unwrap().u32().unwrap();
         assert_eq!(ct_ref.get(0), Some(150)); // 80 + 70

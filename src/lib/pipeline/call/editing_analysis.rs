@@ -14,7 +14,7 @@ use log::info;
 use nalgebra_sparse::CsrMatrix;
 use polars::prelude::*;
 use rayon::prelude::*;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::sync::Arc;
 
 /// Optimized ref/alt matrix calculation using vectorized sparse operations
@@ -70,12 +70,14 @@ pub fn calculate_ref_alt_matrices(
         compute_editing_matrices_vectorized(&mut adata, &ref_bases, editing_type)?;
 
     // Set matrices
-    adata.layers.insert("ref".to_string(), ref_matrix);
-    adata.layers.insert("alt".to_string(), alt_matrix.clone());
-    adata.layers.insert("others".to_string(), others_matrix);
-
     // Set main matrix X as f64 version of alt matrix
+    // Release any previous X before allocating its replacement, and move alt
+    // into the layer store rather than cloning the complete sparse matrix.
+    adata.x = None;
     adata.x = Some(convert_u32_to_f64_csr(&alt_matrix));
+    adata.layers.insert("ref".to_string(), ref_matrix);
+    adata.layers.insert("alt".to_string(), alt_matrix);
+    adata.layers.insert("others".to_string(), others_matrix);
 
     // Calculate observation-level statistics using vectorized operations
     adata = calculate_observation_sums_vectorized(adata)?;
@@ -84,25 +86,16 @@ pub fn calculate_ref_alt_matrices(
     Ok(adata)
 }
 
-/// Highly optimized computation using one-hot mask multiplication (inspired by Python implementation)
-///
-/// This function uses a mask-based approach similar to the Python implementation for maximum efficiency:
-/// 1. Creates one-hot encoded masks for ref/alt/others positions based on ref_base at each site
-/// 2. For each base matrix (A, T, G, C), multiplies by the appropriate masks
-/// 3. Accumulates results efficiently using sparse matrix operations
-///
-/// # Example for AG editing:
-/// - When ref_base=A: ref mask has 1 at position, alt mask has 0
-/// - When ref_base=T: ref mask has 1 at position, alt mask has 0
-/// - The base matrix (A, T, G, C) is multiplied element-wise with these masks
-///
-/// This ensures biologically accurate allele counting with O(nnz) complexity.
+/// Build the three final matrices with two row-wise passes over the base layers:
+/// count output entries, then fill exactly allocated CSR buffers. Sorted rows
+/// are merged directly, avoiding twelve masked contribution matrices and the
+/// subsequent sparse additions.
 fn compute_editing_matrices_vectorized(
     adata: &mut AnnDataContainer,
     ref_bases: &[char],
     editing_type: &EditingType,
 ) -> Result<(CsrMatrix<u32>, CsrMatrix<u32>, CsrMatrix<u32>)> {
-    info!("Computing editing matrices with optimized mask-based sparse operations");
+    info!("Computing editing matrices with fused row-wise sparse operations");
 
     // Collect strand-collapsed base layers
     let base_matrices = collect_strand_aware_base_layers(adata)?;
@@ -113,42 +106,109 @@ fn compute_editing_matrices_vectorized(
         ));
     }
 
-    let n_vars = adata.n_vars;
+    let n_rows = adata.n_obs;
+    let n_cols = adata.n_vars;
+    if ref_bases.len() != n_cols
+        || base_matrices
+            .iter()
+            .any(|(_, matrix)| matrix.nrows() != n_rows || matrix.ncols() != n_cols)
+    {
+        return Err(RedicatError::DataProcessing(
+            "Base matrices and reference bases must match AnnData dimensions".to_string(),
+        ));
+    }
 
-    // Build one-hot encoding masks for ref, alt, and others positions
-    let (ref_masks, alt_masks, others_masks) = build_onehot_masks(ref_bases, editing_type, n_vars);
-
-    // Process each base (A, T, G, C) in parallel
-    let base_contributions: Vec<_> = base_matrices
-        .par_iter()
-        .map(|(base, base_matrix)| {
-            info!(
-                "Processing base {} with {} non-zeros",
-                base,
-                base_matrix.nnz()
-            );
-
-            let ref_mask = ref_masks.get(base).expect("Missing ref mask");
-            let alt_mask = alt_masks.get(base).expect("Missing alt mask");
-            let others_mask = others_masks.get(base).expect("Missing others mask");
-
-            // Apply masks using element-wise multiplication (only non-zero elements)
-            let ref_contribution = apply_column_mask(base_matrix, ref_mask);
-            let alt_contribution = apply_column_mask(base_matrix, alt_mask);
-            let others_contribution = apply_column_mask(base_matrix, others_mask);
-
-            (ref_contribution, alt_contribution, others_contribution)
+    let alt_bases: Vec<char> = ref_bases
+        .iter()
+        .map(|&base| editing_type.get_alt_base_for_ref(base))
+        .collect();
+    // One compact category per (base, site), not three full boolean masks.
+    let categories: Vec<Vec<u8>> = base_matrices
+        .iter()
+        .map(|(base, _)| {
+            ref_bases
+                .iter()
+                .zip(&alt_bases)
+                .map(|(reference, alternate)| {
+                    if base == reference {
+                        0
+                    } else if base == alternate {
+                        1
+                    } else {
+                        2
+                    }
+                })
+                .collect()
         })
         .collect();
 
-    // Accumulate contributions using parallel tree reduction
-    let ref_contribs: Vec<&CsrMatrix<u32>> = base_contributions.iter().map(|(r, _, _)| r).collect();
-    let alt_contribs: Vec<&CsrMatrix<u32>> = base_contributions.iter().map(|(_, a, _)| a).collect();
-    let others_contribs: Vec<&CsrMatrix<u32>> = base_contributions.iter().map(|(_, _, o)| o).collect();
+    let counts: Vec<[usize; 3]> = (0..n_rows)
+        .into_par_iter()
+        .map(|row| {
+            let mut counts = [0; 3];
+            visit_editing_row(&base_matrices, &categories, row, |category, _, _| {
+                counts[category] += 1;
+            });
+            counts
+        })
+        .collect();
+    let mut offsets: [Vec<usize>; 3] = std::array::from_fn(|_| {
+        let mut offsets = Vec::with_capacity(n_rows + 1);
+        offsets.push(0);
+        offsets
+    });
+    for row_counts in &counts {
+        for category in 0..3 {
+            let next = offsets[category].last().unwrap() + row_counts[category];
+            offsets[category].push(next);
+        }
+    }
+    let [ref_offsets, alt_offsets, others_offsets] = offsets;
+    let mut ref_columns = vec![0; *ref_offsets.last().unwrap()];
+    let mut alt_columns = vec![0; *alt_offsets.last().unwrap()];
+    let mut others_columns = vec![0; *others_offsets.last().unwrap()];
+    let mut ref_values = vec![0; ref_columns.len()];
+    let mut alt_values = vec![0; alt_columns.len()];
+    let mut others_values = vec![0; others_columns.len()];
 
-    let ref_matrix = SparseOps::parallel_sum_matrices(&ref_contribs)?;
-    let alt_matrix = SparseOps::parallel_sum_matrices(&alt_contribs)?;
-    let others_matrix = SparseOps::parallel_sum_matrices(&others_contribs)?;
+    // Split buffers into disjoint row slices before sharing them with Rayon.
+    // This needs O(n_rows) slice descriptors, but no per-row heap allocations
+    // and no raw-pointer Send/Sync wrappers.
+    let mut ref_tail = (ref_columns.as_mut_slice(), ref_values.as_mut_slice());
+    let mut alt_tail = (alt_columns.as_mut_slice(), alt_values.as_mut_slice());
+    let mut others_tail = (others_columns.as_mut_slice(), others_values.as_mut_slice());
+    let output_rows: Vec<_> = counts
+        .iter()
+        .map(|count| {
+            [
+                take_editing_row(&mut ref_tail, count[0]),
+                take_editing_row(&mut alt_tail, count[1]),
+                take_editing_row(&mut others_tail, count[2]),
+            ]
+        })
+        .collect();
+    output_rows
+        .into_par_iter()
+        .enumerate()
+        .for_each(|(row, mut outputs)| {
+            let mut written = [0; 3];
+            visit_editing_row(&base_matrices, &categories, row, |category, col, value| {
+                let idx = written[category];
+                outputs[category].0[idx] = col;
+                outputs[category].1[idx] = value;
+                written[category] += 1;
+            });
+            debug_assert_eq!(written, counts[row]);
+        });
+
+    let build = |offsets, columns, values| {
+        CsrMatrix::try_from_csr_data(n_rows, n_cols, offsets, columns, values).map_err(|err| {
+            RedicatError::SparseMatrix(format!("Failed to build editing matrix: {}", err))
+        })
+    };
+    let ref_matrix = build(ref_offsets, ref_columns, ref_values)?;
+    let alt_matrix = build(alt_offsets, alt_columns, alt_values)?;
+    let others_matrix = build(others_offsets, others_columns, others_values)?;
 
     info!(
         "Completed optimized editing matrix computation: ref_nnz={}, alt_nnz={}, others_nnz={}",
@@ -160,137 +220,55 @@ fn compute_editing_matrices_vectorized(
     Ok((ref_matrix, alt_matrix, others_matrix))
 }
 
-/// Build one-hot encoding masks for ref/alt/others positions
-/// Returns three HashMaps: ref_masks, alt_masks, others_masks
-/// Each maps base char -> boolean mask indicating which columns belong to that category
-fn build_onehot_masks(
-    ref_bases: &[char],
-    editing_type: &EditingType,
-    n_vars: usize,
-) -> (
-    HashMap<char, Vec<bool>>,
-    HashMap<char, Vec<bool>>,
-    HashMap<char, Vec<bool>>,
-) {
-    let bases = ['A', 'T', 'G', 'C'];
-
-    let mut ref_masks: HashMap<char, Vec<bool>> = HashMap::new();
-    let mut alt_masks: HashMap<char, Vec<bool>> = HashMap::new();
-    let mut others_masks: HashMap<char, Vec<bool>> = HashMap::new();
-
-    // Initialize all masks to false
-    for &base in &bases {
-        ref_masks.insert(base, vec![false; n_vars]);
-        alt_masks.insert(base, vec![false; n_vars]);
-        others_masks.insert(base, vec![false; n_vars]);
-    }
-
-    // Build masks in parallel for each position
-    let position_data: Vec<_> = ref_bases
-        .par_iter()
-        .enumerate()
-        .map(|(var_idx, &ref_base)| {
-            let alt_base = editing_type.get_alt_base_for_ref(ref_base);
-            (var_idx, ref_base, alt_base)
-        })
-        .collect();
-
-    // Apply mask updates
-    for (var_idx, ref_base, alt_base) in position_data {
-        // Set ref mask
-        if let Some(mask) = ref_masks.get_mut(&ref_base) {
-            mask[var_idx] = true;
-        }
-
-        // Set alt mask
-        if alt_base != 'N' {
-            if let Some(mask) = alt_masks.get_mut(&alt_base) {
-                mask[var_idx] = true;
-            }
-        }
-
-        // Set others masks (all bases except ref and alt)
-        for &base in &bases {
-            if base != ref_base && base != alt_base {
-                if let Some(mask) = others_masks.get_mut(&base) {
-                    mask[var_idx] = true;
-                }
-            }
-        }
-    }
-
-    (ref_masks, alt_masks, others_masks)
+fn take_editing_row<'a>(
+    tail: &mut (&'a mut [usize], &'a mut [u32]),
+    len: usize,
+) -> (&'a mut [usize], &'a mut [u32]) {
+    let (columns, remaining_columns) = std::mem::take(&mut tail.0).split_at_mut(len);
+    let (values, remaining_values) = std::mem::take(&mut tail.1).split_at_mut(len);
+    *tail = (remaining_columns, remaining_values);
+    (columns, values)
 }
 
-/// Apply a column mask to a sparse matrix efficiently.
-/// Uses a two-pass approach that avoids per-row heap allocations:
-///   Pass 1 (parallel): count kept entries per row → compute row_offsets + total nnz
-///   Pass 2 (parallel): write col_indices and values directly into pre-allocated arrays
-fn apply_column_mask(matrix: &CsrMatrix<u32>, col_mask: &[bool]) -> CsrMatrix<u32> {
-    let n_rows = matrix.nrows();
-    let n_cols = matrix.ncols();
-
-    // --- Pass 1: count kept entries per row (parallel) ---
-    let counts: Vec<usize> = (0..n_rows)
-        .into_par_iter()
-        .map(|row_idx| {
-            let row = matrix.row(row_idx);
-            row.col_indices()
-                .iter()
-                .zip(row.values())
-                .filter(|(&c, &v)| c < col_mask.len() && col_mask[c] && v > 0)
-                .count()
-        })
-        .collect();
-
-    // Build row_offsets from counts (prefix sum, sequential — O(n_rows))
-    let mut row_offsets = Vec::with_capacity(n_rows + 1);
-    row_offsets.push(0usize);
-    for &cnt in &counts {
-        row_offsets.push(row_offsets.last().unwrap() + cnt);
+/// Merge up to four sorted base rows, classifying and summing each column.
+/// The fixed-size cursors avoid allocating temporary vectors per cell.
+fn visit_editing_row(
+    matrices: &[(char, CsrMatrix<u32>)],
+    categories: &[Vec<u8>],
+    row: usize,
+    mut emit: impl FnMut(usize, usize, u32),
+) {
+    let mut columns: [&[usize]; 4] = [&[]; 4];
+    let mut values: [&[u32]; 4] = [&[]; 4];
+    let mut cursors = [0; 4];
+    for (idx, (_, matrix)) in matrices.iter().enumerate() {
+        let (offsets, cols, vals) = matrix.csr_data();
+        columns[idx] = &cols[offsets[row]..offsets[row + 1]];
+        values[idx] = &vals[offsets[row]..offsets[row + 1]];
     }
-    let total_nnz = *row_offsets.last().unwrap();
-
-    if total_nnz == 0 {
-        return CsrMatrix::zeros(n_rows, n_cols);
-    }
-
-    // --- Pass 2: fill col_indices + values in parallel ---
-    // Pre-allocate flat arrays; each row writes into its own non-overlapping slice.
-    let mut col_indices = vec![0usize; total_nnz];
-    let mut values = vec![0u32; total_nnz];
-
-    // Wrap raw pointers in Send+Sync newtypes so rayon can share them.
-    struct SendPtr<T>(*mut T);
-    unsafe impl<T> Send for SendPtr<T> {}
-    unsafe impl<T> Sync for SendPtr<T> {}
-
-    let col_ptr = SendPtr(col_indices.as_mut_ptr());
-    let val_ptr = SendPtr(values.as_mut_ptr());
-
-    // SAFETY: each row writes to [row_offsets[i] .. row_offsets[i+1]),
-    // which are disjoint by construction of the prefix sum.
-    (0..n_rows).into_par_iter().for_each(|row_idx| {
-        let row = matrix.row(row_idx);
-        let start = row_offsets[row_idx];
-        let mut pos = 0usize;
-        for (&col_idx, &value) in row.col_indices().iter().zip(row.values()) {
-            if col_idx < col_mask.len() && col_mask[col_idx] && value > 0 {
-                unsafe {
-                    *col_ptr.0.add(start + pos) = col_idx;
-                    *val_ptr.0.add(start + pos) = value;
+    while let Some(col) = (0..matrices.len())
+        .filter_map(|idx| columns[idx].get(cursors[idx]).copied())
+        .min()
+    {
+        let mut sums = [0u32; 3];
+        let mut present = [false; 3];
+        for idx in 0..matrices.len() {
+            if columns[idx].get(cursors[idx]) == Some(&col) {
+                let value = values[idx][cursors[idx]];
+                if value > 0 {
+                    let category = categories[idx][col] as usize;
+                    sums[category] += value;
+                    present[category] = true;
                 }
-                pos += 1;
+                cursors[idx] += 1;
             }
         }
-        debug_assert_eq!(pos, counts[row_idx]);
-    });
-
-    // SAFETY: Per-row col_indices come from the original CSR which is sorted,
-    // and our filter preserves that ordering. nalgebra_sparse requires sorted
-    // column indices within each row.
-    CsrMatrix::try_from_csr_data(n_rows, n_cols, row_offsets, col_indices, values)
-        .unwrap_or_else(|_| CsrMatrix::zeros(n_rows, n_cols))
+        for category in 0..3 {
+            if present[category] {
+                emit(category, col, sums[category]);
+            }
+        }
+    }
 }
 
 /// Collect strand-aware base matrices by collapsing positive (*1) and negative (*0) layers.
@@ -419,6 +397,7 @@ pub fn annotate_variants_pipeline(
 
     let mut adata = adata;
     adata = mark_editing_sites(adata, &editing_sites)?;
+    drop(editing_sites);
     adata = filter_sites_by_coverage(adata, min_coverage)?;
     adata = count_base_levels(adata)?;
     adata = add_reference_bases(adata, reference)?;
@@ -435,25 +414,35 @@ pub fn annotate_variants_pipeline(
     Ok(adata)
 }
 
-pub fn calculate_cei(mut adata: AnnDataContainer) -> Result<AnnDataContainer> {
-    info!("Calculating Cell Editing Index (CEI)...");
+pub fn calculate_scei(mut adata: AnnDataContainer) -> Result<AnnDataContainer> {
+    info!("Calculating single-cell Editing Index (scEI)...");
 
-    let cei_expr = col("alt").cast(DataType::Float32)
+    let scei_expr = col("alt").cast(DataType::Float32)
         / (col("ref").cast(DataType::Float32) + col("alt").cast(DataType::Float32));
 
-    let cei_series = adata
+    let scei_series = adata
         .obs
         .clone()
         .lazy()
-        .with_columns([cei_expr.fill_null(0.0).alias("CEI")])
+        .with_columns([scei_expr.fill_null(0.0).alias("scEI")])
         .collect()?
-        .column("CEI")?
+        .column("scEI")?
         .clone();
 
     // Fixed DataFrame mutation
+    let _ = adata.obs.drop_in_place("scEI");
+    // Both names are reserved generated columns, including on mode switches.
     let _ = adata.obs.drop_in_place("CEI");
-    adata.obs.hstack_mut(&[cei_series.into_column()])?;
-    info!("CEI calculated");
+    adata.obs.hstack_mut(&[scei_series.into_column()])?;
+    info!("scEI calculated");
+    Ok(adata)
+}
+
+/// Compatibility entry point with the pre-0.4.3 output column.
+#[deprecated(since = "0.4.3", note = "Use calculate_scei; this alias will be removed in 0.4.4")]
+pub fn calculate_cei(adata: AnnDataContainer) -> Result<AnnDataContainer> {
+    let mut adata = calculate_scei(adata)?;
+    adata.obs.rename("scEI", "CEI".into())?;
     Ok(adata)
 }
 
@@ -839,6 +828,141 @@ fn classify_mismatch_fast(
 mod tests {
     use super::*;
     use crate::core::sparse::SparseOps;
+    use std::collections::HashMap;
+
+    // Keep a simple mask-based reference implementation in tests only. It
+    // checks the fused implementation against the previous counting rules.
+    fn apply_column_mask(matrix: &CsrMatrix<u32>, mask: &[bool]) -> CsrMatrix<u32> {
+        let triplets = matrix.triplet_iter().filter_map(|(row, col, &value)| {
+            (mask.get(col).copied().unwrap_or(false) && value > 0)
+                .then_some((row, col, value))
+        }).collect();
+        SparseOps::from_triplets_u32(matrix.nrows(), matrix.ncols(), triplets).unwrap()
+    }
+
+    fn build_onehot_masks(
+        ref_bases: &[char], editing_type: &EditingType, n_vars: usize,
+    ) -> (HashMap<char, Vec<bool>>, HashMap<char, Vec<bool>>, HashMap<char, Vec<bool>>) {
+        let mut reference = HashMap::new();
+        let mut alternate = HashMap::new();
+        let mut others = HashMap::new();
+        for base in ['A', 'T', 'G', 'C'] {
+            let mut ref_mask = vec![false; n_vars];
+            let mut alt_mask = vec![false; n_vars];
+            let mut others_mask = vec![false; n_vars];
+            for (col, &ref_base) in ref_bases.iter().enumerate() {
+                let alt_base = editing_type.get_alt_base_for_ref(ref_base);
+                ref_mask[col] = base == ref_base;
+                alt_mask[col] = base == alt_base;
+                others_mask[col] = base != ref_base && base != alt_base;
+            }
+            reference.insert(base, ref_mask);
+            alternate.insert(base, alt_mask);
+            others.insert(base, others_mask);
+        }
+        (reference, alternate, others)
+    }
+
+    #[test]
+    fn fused_editing_matrices_match_mask_reference_for_all_types() {
+        for n_rows in [0, 1, 7] {
+            for n_cols in [0, 5, 13] {
+                for layout in 0..4 {
+                    let mut input = AnnDataContainer::new(n_rows, n_cols);
+                    let ref_bases: Vec<char> = (0..n_cols)
+                        .map(|col| ['A', 'T', 'G', 'C', 'N'][col % 5]).collect();
+                    for (base_idx, base) in ['A', 'T', 'G', 'C'].iter().enumerate() {
+                        for strand in 0..2 {
+                            // Exercise missing layers, one strand, and both strands.
+                            if (base_idx + strand + layout) % 4 == 0 { continue; }
+                            let triplets: Vec<_> = (0..n_rows).flat_map(|row| {
+                                (0..n_cols).filter_map(move |col| {
+                                    // Keep empty rows, disjoint patterns, overlap, and explicit zeros.
+                                    (row % 4 != 2 && (row + col + base_idx + strand) % 3 != 0)
+                                        .then_some((row, col, ((row * 3 + col + base_idx + strand) % 11) as u32))
+                                })
+                            }).collect();
+                            input.layers.insert(format!("{}{}", base, strand),
+                                csr_from_triplets(n_rows, n_cols, &triplets));
+                        }
+                    }
+                    for editing_type in EditingType::all_types() {
+                        let mut reference_input = input.clone();
+                        let bases = collect_strand_aware_base_layers(&mut reference_input).unwrap();
+                        let (refs, alts, others) = build_onehot_masks(&ref_bases, &editing_type, n_cols);
+                        let expected: Vec<_> = [&refs, &alts, &others].iter().map(|masks| {
+                            let contributions: Vec<_> = bases.iter().map(|(base, matrix)| {
+                                apply_column_mask(matrix, &masks[base])
+                            }).collect();
+                            SparseOps::parallel_sum_matrices(&contributions.iter().collect::<Vec<_>>()).unwrap()
+                        }).collect();
+                        let (reference, alternate, others) = compute_editing_matrices_vectorized(
+                            &mut input.clone(), &ref_bases, &editing_type,
+                        ).unwrap();
+                        assert_eq!([reference, alternate, others].as_slice(), expected.as_slice(),
+                            "type={:?}, shape={}x{}, layout={}", editing_type, n_rows, n_cols, layout);
+                    }
+                }
+            }
+        }
+    }
+
+    proptest::proptest! {
+        #[test]
+        fn fused_editing_matrices_match_dense_counts(
+            n_rows in 1usize..8,
+            n_cols in 1usize..20,
+            type_idx in 0usize..6,
+            seeds in proptest::collection::vec(0u32..200, 8),
+        ) {
+            let editing_type = EditingType::all_types()[type_idx].clone();
+            let ref_bases: Vec<char> = (0..n_cols)
+                .map(|col| ['A', 'T', 'G', 'C', 'N'][(col + seeds[0] as usize) % 5])
+                .collect();
+            let mut input = AnnDataContainer::new(n_rows, n_cols);
+            let mut expected = vec![[0u32; 3]; n_rows * n_cols];
+            for (base_idx, base) in ['A', 'T', 'G', 'C'].iter().enumerate() {
+                for strand in 0..2 {
+                    let seed = seeds[base_idx * 2 + strand];
+                    // Always retain one layer, but vary the remaining layers.
+                    if seed % 3 == 0 && (base_idx != 0 || strand != 1) {
+                        continue;
+                    }
+                    let mut triplets = Vec::new();
+                    for row in 0..n_rows {
+                        for col in 0..n_cols {
+                            let value = (seed + row as u32 * 5 + col as u32 * 7) % 17;
+                            if value % 4 == 0 { continue; }
+                            triplets.push((row, col, value));
+                            let category = if *base == ref_bases[col] {
+                                0
+                            } else if *base == editing_type.get_alt_base_for_ref(ref_bases[col]) {
+                                1
+                            } else {
+                                2
+                            };
+                            expected[row * n_cols + col][category] += value;
+                        }
+                    }
+                    input.layers.insert(format!("{}{}", base, strand),
+                        csr_from_triplets(n_rows, n_cols, &triplets));
+                }
+            }
+            let (reference, alternate, others) = compute_editing_matrices_vectorized(
+                &mut input, &ref_bases, &editing_type,
+            ).unwrap();
+            for (category, matrix) in [&reference, &alternate, &others].iter().enumerate() {
+                proptest::prop_assert_eq!(matrix.nnz(),
+                    expected.iter().filter(|counts| counts[category] > 0).count());
+                for row in 0..n_rows {
+                    for col in 0..n_cols {
+                        proptest::prop_assert_eq!(matrix_value(matrix, row, col),
+                            expected[row * n_cols + col][category]);
+                    }
+                }
+            }
+        }
+    }
 
     fn csr_from_triplets(
         n_rows: usize,
@@ -974,16 +1098,16 @@ mod tests {
         assert_eq!(alt_values.get(0), Some(2));
         assert_eq!(alt_values.get(1), Some(1));
 
-        let adata = calculate_cei(adata).expect("CEI calculation failed");
-        let cei_col = adata.obs.column("CEI").expect("missing CEI column");
-        let cei_values: Vec<f32> = cei_col
+        let adata = calculate_scei(adata).expect("scEI calculation failed");
+        let scei_col = adata.obs.column("scEI").expect("missing scEI column");
+        let scei_values: Vec<f32> = scei_col
             .f32()
-            .expect("CEI column not float")
+            .expect("scEI column not float")
             .into_iter()
             .map(|value| value.unwrap_or(0.0))
             .collect();
-        assert!((cei_values[0] - 0.2).abs() < f32::EPSILON);
-        assert!((cei_values[1] - 0.2).abs() < f32::EPSILON);
+        assert!((scei_values[0] - 0.2).abs() < f32::EPSILON);
+        assert!((scei_values[1] - 0.2).abs() < f32::EPSILON);
     }
 
     #[test]
@@ -1852,21 +1976,46 @@ mod tests {
         assert!(combined_filter_mask(&var_df).is_err());
     }
 
-    // --- CEI calculation ---
+    // --- scEI calculation ---
 
     #[test]
-    fn test_calculate_cei_zero_denominator() {
+    #[allow(deprecated)]
+    fn test_scei_legacy_roundtrip_preserves_values_and_labels() {
+        let mut adata = AnnDataContainer::new(4, 1);
+        adata.obs = DataFrame::new(vec![
+            Series::new("obs_names".into(), &["CEI", "scEI", "001", "NA"]).into_column(),
+            Series::new("ref".into(), &[Some(3u32), Some(0), None, Some(9)]).into_column(),
+            Series::new("alt".into(), &[1u32, 0, 2, 1]).into_column(),
+            Series::new("CEI".into(), &[99f32; 4]).into_column(),
+            Series::new("scEI".into(), &[98f32; 4]).into_column(),
+        ]).unwrap();
+        let canonical = calculate_scei(adata).unwrap();
+        assert!(canonical.obs.column("CEI").is_err());
+        let values = canonical.obs.column("scEI").unwrap().f32().unwrap();
+        assert_eq!(values.get(0), Some(0.25));
+        assert!(values.get(1).unwrap().is_nan());
+        assert_eq!(values.get(2), Some(0.0));
+        assert_eq!(values.get(3), Some(0.1));
+        let legacy = calculate_cei(canonical.clone()).unwrap();
+        assert!(legacy.obs.column("scEI").is_err());
+        let roundtrip = calculate_scei(legacy).unwrap();
+        assert!(canonical.obs.equals_missing(&roundtrip.obs));
+        assert_eq!(roundtrip.obs.column("obs_names").unwrap().str().unwrap().get(0), Some("CEI"));
+    }
+
+    #[test]
+    fn test_calculate_scei_zero_denominator() {
         let mut adata = AnnDataContainer::new(2, 1);
         adata.obs = DataFrame::new(vec![
             Series::new("obs_names".into(), &["c0", "c1"]).into_column(),
             Series::new("ref".into(), &[0u32, 0u32]).into_column(),
             Series::new("alt".into(), &[0u32, 5u32]).into_column(),
         ]).unwrap();
-        let result = calculate_cei(adata).unwrap();
-        let cei = result.obs.column("CEI").unwrap().f32().unwrap();
+        let result = calculate_scei(adata).unwrap();
+        let scei = result.obs.column("scEI").unwrap().f32().unwrap();
         // 0/(0+0) produces NaN (division by zero), fill_null only catches null not NaN
-        assert!(cei.get(0).unwrap().is_nan());
-        assert_eq!(cei.get(1), Some(1.0)); // 5/(0+5)=1.0
+        assert!(scei.get(0).unwrap().is_nan());
+        assert_eq!(scei.get(1), Some(1.0)); // 5/(0+5)=1.0
     }
 
     // --- calculate_site_mismatch_stats ---

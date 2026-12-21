@@ -35,7 +35,7 @@ pub(crate) fn bed_to_intervals(
     bed_file: &PathBuf,
     merge: bool,
 ) -> Result<Vec<Lapper<u32, ()>>> {
-    let mut bed_reader = bed::Reader::from_file(bed_file)?;
+    let mut bed_reader = bed::Reader::new(crate::core::io::open_text(bed_file)?);
     let mut intervals = vec![vec![]; header.target_count() as usize];
     for (i, record) in bed_reader.records().enumerate() {
         let record = record?;
@@ -141,4 +141,32 @@ pub(crate) fn merge_intervals(
             lapper
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use flate2::{write::GzEncoder, Compression};
+    use rust_htslib::bam::{header::HeaderRecord, Header};
+    use std::io::Write;
+
+    #[test]
+    fn gzip_regions_keep_half_open_bounds() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("regions.bed.gz");
+        let mut header = Header::new();
+        header.push_record(
+            HeaderRecord::new(b"SQ")
+                .push_tag(b"SN", "chr1")
+                .push_tag(b"LN", 500),
+        );
+        let header = HeaderView::from_header(&header);
+        let mut gz = GzEncoder::new(Vec::new(), Compression::fast());
+        gz.write_all(b"chr1\t3\t10\n").unwrap();
+        std::fs::write(&path, gz.finish().unwrap()).unwrap();
+        let intervals = bed_to_intervals(&header, &path, false).unwrap();
+        assert_eq!(intervals[0].find(2, 3).count(), 0);
+        assert_eq!(intervals[0].find(3, 4).count(), 1);
+        assert_eq!(intervals[0].find(10, 11).count(), 0);
+    }
 }

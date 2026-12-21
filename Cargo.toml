@@ -1,6 +1,6 @@
 [package]
 name = "redicat"
-version = "0.4.2"
+version = "0.4.3"
 authors = ["Li Jiaxuan <lijiaxaun2023@mail.sustech.edu.cn>"]
 edition = "2018"
 license = "MIT"
@@ -24,10 +24,6 @@ codegen-units = 1
 debug = false     # Remove debug info
 panic = "abort"   # Smaller binary, slightly faster
 strip = true
-
-[target.x86_64-unknown-linux-gnu]
-rustflags = ["-C", "target-cpu=native"]
-
 
 [lib]
 name = "redicat_lib"
@@ -60,8 +56,6 @@ gzp = "0.10"
 itertools = "0.10.5"
 lazy_static = "1.5.0"
 log = "0.4.27"
-lru_time_cache = "0.11.11"
-ndarray = "0.15.6"
 num_cpus = "1.17.0"
 rayon = "1.10.0"
 rust-htslib = { version = "0.50.0" }
@@ -70,15 +64,12 @@ parking_lot = "0.12.1"
 serde = { version = "1.0.219", features = ["derive"] }
 smartstring = { version = "0.2.10", features = ["serde"] }
 structopt = "0.3.26"
-sprs = "0.11.2"
 termcolor = "1.4.1"
 nalgebra-sparse = "=0.10.0"
 nalgebra = "0.33.2"
 clap = { version = "4.5.45", features = ["derive"] }
-ahash = "0.8.12"
 memmap2 = "0.9.7"
 thiserror = "2.0.14"
-polars-arrow = "0.45.1"
 rustc-hash = "2.1.1"
 smallvec = "1.15.1"
 once_cell = "1.19.0"
@@ -86,14 +77,15 @@ tempfile = "3.20.0"
 chrono = { version = "0.4.39", default-features = true, features = ["clock"] }
 
 [dev-dependencies]
-assert_approx_eq = "1.1.0"
 criterion = { version = "0.7.0", features = ["html_reports"] }
 proptest = "1.7.0"
-rstest = "0.11.0"
 tempfile = "3.20.0"
 
 [[bench]]
 name = "bam2mtx_bench"
 harness = false
 
+[[bench]]
+name = "call_bench"
+harness = false
 

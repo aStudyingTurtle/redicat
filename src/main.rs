@@ -1,9 +1,7 @@
 //! REDICAT - RNA Editing Cellular Assessment Toolkit
 //!
 //! REDICAT (RNA Editing Cellular Assessment Toolkit) is a highly parallelized utility
-//! for analyzing RNA editing events in single-cell RNA-seq data. Originally designed for
-//! detecting indels in reduced representation sequencing data, REDICAT has been extended
-//! to include powerful functionality for comprehensive RNA editing analysis.
+//! for analyzing RNA editing events in single-cell RNA-seq data.
 //!
 //! # Tools
 //!
@@ -17,7 +15,7 @@
 //!
 //! ```bash
 //! # Analyze base depth at each position
-//! redicat bulk input.bam
+//! redicat bulk input.bam --output positions.tsv.gz
 //!
 //! # Convert BAM to single-cell matrix
 //! redicat bam2mtx --bam input.bam --tsv positions.tsv --barcodes barcodes.tsv --output matrix.h5ad

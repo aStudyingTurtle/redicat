@@ -3,15 +3,15 @@ use log::{error, info};
 use std::sync::Arc;
 
 use crate::commands::common;
-use redicat_lib::call::anndata_ops::{read_anndata_h5ad, write_anndata_h5ad};
-use redicat_lib::call::annotate_variants_pipeline;
-use redicat_lib::call::calculate_cei;
-use redicat_lib::call::calculate_ref_alt_matrices;
-use redicat_lib::call::calculate_site_mismatch_stats;
-use redicat_lib::call::editing::load_rediportal_parallel;
-use redicat_lib::call::reference_genome::ReferenceGenome;
-use redicat_lib::call::RedicatError;
 use redicat_lib::call::anndata_ops::MemoryBudget;
+use redicat_lib::call::anndata_ops::{read_anndata_h5ad_without_x, write_anndata_h5ad};
+use redicat_lib::call::annotate_variants_pipeline;
+use redicat_lib::call::calculate_ref_alt_matrices;
+use redicat_lib::call::calculate_scei;
+use redicat_lib::call::calculate_site_mismatch_stats;
+use redicat_lib::call::reference_genome::ReferenceGenome;
+use redicat_lib::call::validation::validate_output_path;
+use redicat_lib::call::RedicatError;
 
 use super::args::CallArgs;
 
@@ -51,7 +51,7 @@ fn execute_pipeline(args: &CallArgs) -> Result<(), RedicatError> {
     info!("Memory budget: {} GB", args.max_memory_gb);
 
     info!("Reading input AnnData file: {}", args.input);
-    let mut adata = read_anndata_h5ad(&args.input)
+    let mut adata = read_anndata_h5ad_without_x(&args.input)
         .map_err(|e| RedicatError::DataProcessing(format!("Failed to read input file: {}", e)))?;
 
     adata.set_memory_budget(budget);
@@ -64,13 +64,12 @@ fn execute_pipeline(args: &CallArgs) -> Result<(), RedicatError> {
     info!("Loading reference genome: {}", args.fa);
     let reference = Arc::new(ReferenceGenome::new(&args.fa)?);
 
-    info!("Loading site white list data: {}", args.site_white_list);
-    let editing_sites = Arc::new(load_rediportal_parallel(&args.site_white_list)?);
+    let editing_sites = super::sites::load(args, &adata.var_names)?;
 
     info!("Annotating variants...");
     adata = annotate_variants_pipeline(
         adata,
-        editing_sites.clone(),
+        Arc::new(editing_sites),
         reference.clone(),
         &args.editingtype,
         args.max_other_threshold as f32,
@@ -85,14 +84,18 @@ fn execute_pipeline(args: &CallArgs) -> Result<(), RedicatError> {
     );
     adata = calculate_ref_alt_matrices(adata, &args.editingtype)?;
 
-    info!("Calculating CEI...");
-    adata = calculate_cei(adata)?;
+    info!("Calculating scEI...");
+    adata = calculate_scei(adata)?;
+    if args.output_names == "legacy" {
+        adata.obs.rename("scEI", "CEI".into())?;
+    }
 
     info!("Calculating site-level mismatch statistics...");
     let (ref_base, alt_base) = args.editingtype.to_bases();
     adata = calculate_site_mismatch_stats(adata, ref_base, alt_base)?;
 
     info!("Writing output: {}", args.output);
+    validate_output_path(&args.output)?;
     write_anndata_h5ad(&mut adata, &args.output)
         .map_err(|e| RedicatError::DataProcessing(format!("Failed to write output file: {}", e)))?;
 

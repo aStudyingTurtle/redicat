@@ -246,7 +246,11 @@ mod tests {
 
     #[test]
     fn test_pileup_position_from_bam() {
-        let bam_path = Path::new("test/chr22.bam");
+        let bam_path = if Path::new("test/chr22.bam").exists() {
+            Path::new("test/chr22.bam")
+        } else {
+            Path::new("chr22.bam")
+        };
         // test for chr22:50783283
         let site_pos = 50783283;
         // Only run this test if  the file exists
@@ -264,6 +268,7 @@ mod tests {
             let read_filter = DefaultReadFilter::new(255);
 
             // Process the pileup
+            let mut checked_positions = 0;
             for pileup_result in bam.pileup() {
                 let pileup = pileup_result.expect("Failed to get pileup");
                 // Convert to PileupPosition
@@ -276,6 +281,7 @@ mod tests {
                 if !(position.pos == site_pos - 1) {
                     continue;
                 }
+                checked_positions += 1;
                 // Print the position information
                 eprintln!("Reference: {}", position.ref_seq);
                 eprintln!("Position: {}", position.pos + 1);
@@ -292,6 +298,7 @@ mod tests {
                 // We only want the first position
                 // break;
             }
+            assert_eq!(checked_positions, 1, "fixture must cover the asserted site");
         } else {
             eprintln!("Test BAM file not found, skipping test");
             // Panic to see if the test is running

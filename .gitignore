@@ -1,10 +1,7 @@
 /target
-/test
-project_info.md
-project.md
-test/**
-chr22.tsv.gz
+/test/*
 perf.data*
-flamegraph.svg
-memory_analysis.md
 py/** */
+/.venv/
+/work/
+/regions/*.bed.gz

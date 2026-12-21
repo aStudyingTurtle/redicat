@@ -13,16 +13,14 @@ use log::{debug, info, warn};
 use nalgebra_sparse::CsrMatrix;
 use polars::prelude::*;
 use std::collections::HashMap;
-use std::convert::TryFrom;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tempfile::TempDir;
 
-/// Configurable memory budget that controls when layers are spilled to disk.
+/// Configured layer-memory threshold for callers using the explicit spill API.
 ///
-/// When the estimated in-memory size of all layers exceeds `limit_bytes`,
-/// individual layers can be transparently spilled to temporary files and
-/// reloaded on demand.
+/// Setting a budget does not trigger automatic spilling. The current `call`
+/// execution path retains resident matrices and does not enforce a RAM cap.
 #[derive(Debug, Clone)]
 pub struct MemoryBudget {
     /// Maximum number of bytes the layer store should occupy before spilling.
@@ -93,7 +91,7 @@ impl AnnDataContainer {
 
     // ---- Memory-budget & spill API ----
 
-    /// Attach a memory budget. Without a budget, spilling never happens.
+    /// Attach budget metadata; this does not trigger or enforce spilling.
     pub fn set_memory_budget(&mut self, budget: MemoryBudget) {
         info!("Memory budget set to {} bytes", budget.limit_bytes);
         self.memory_budget = Some(budget);
@@ -518,6 +516,17 @@ pub fn write_anndata_h5ad(adata: &mut AnnDataContainer, path: &str) -> Result<()
 
 /// Optimized AnnData reading with better error handling and dimension fixing
 pub fn read_anndata_h5ad(path: &str) -> Result<AnnDataContainer> {
+    read_anndata_h5ad_impl(path, true)
+}
+
+/// Read annotations and count layers without materializing X. The call
+/// pipeline derives a new X from the alternate counts, so reading the input X
+/// would duplicate layer data and perform an unused conversion to f64.
+pub fn read_anndata_h5ad_without_x(path: &str) -> Result<AnnDataContainer> {
+    read_anndata_h5ad_impl(path, false)
+}
+
+fn read_anndata_h5ad_impl(path: &str, include_x: bool) -> Result<AnnDataContainer> {
     info!("Reading H5AD file: {}", path);
 
     if !std::path::Path::new(path).exists() {
@@ -563,7 +572,11 @@ pub fn read_anndata_h5ad(path: &str) -> Result<AnnDataContainer> {
 
     let obs = read_obs_dataframe(&adata, &obs_names, n_obs)?;
     let var = read_var_dataframe(&adata, &var_names, n_vars)?;
-    let x = read_x_matrix(&adata)?;
+    let x = if include_x {
+        read_x_matrix(&adata)?
+    } else {
+        None
+    };
     let layers = read_layers_as_u32(&adata)?;
 
     info!(
@@ -780,20 +793,6 @@ fn convert_f64_to_f32_csr(matrix: &CsrMatrix<f64>) -> Result<CsrMatrix<f32>> {
     .map_err(|e| RedicatError::DataProcessing(format!("Failed to convert f64 to f32: {:?}", e)))
 }
 
-fn convert_f32_to_f64_csr(matrix: &CsrMatrix<f32>) -> Result<CsrMatrix<f64>> {
-    let (row_offsets, col_indices, values) = matrix.csr_data();
-    let values_f64: Vec<f64> = values.iter().map(|&x| x as f64).collect();
-
-    CsrMatrix::try_from_csr_data(
-        matrix.nrows(),
-        matrix.ncols(),
-        row_offsets.to_vec(),
-        col_indices.to_vec(),
-        values_f64,
-    )
-    .map_err(|e| RedicatError::DataProcessing(format!("Failed to convert f32 to f64: {:?}", e)))
-}
-
 fn convert_u32_to_f32_csr(matrix: &CsrMatrix<u32>) -> Result<CsrMatrix<f32>> {
     let (row_offsets, col_indices, values) = matrix.csr_data();
     let values_f32: Vec<f32> = values.iter().map(|&x| x as f32).collect();
@@ -808,6 +807,7 @@ fn convert_u32_to_f32_csr(matrix: &CsrMatrix<u32>) -> Result<CsrMatrix<f32>> {
     .map_err(|e| RedicatError::DataProcessing(format!("Failed to convert u32 to f32: {:?}", e)))
 }
 
+#[cfg(test)]
 fn convert_u32_to_f64_csr(matrix: &CsrMatrix<u32>) -> Result<CsrMatrix<f64>> {
     let (row_offsets, col_indices, values) = matrix.csr_data();
     let values_f64: Vec<f64> = values.iter().map(|&x| x as f64).collect();
@@ -823,63 +823,36 @@ fn convert_u32_to_f64_csr(matrix: &CsrMatrix<u32>) -> Result<CsrMatrix<f64>> {
 }
 
 fn convert_array_to_csr_f64(array_data: ArrayData) -> Result<CsrMatrix<f64>> {
-    if let Ok(matrix) = CsrMatrix::<f64>::try_from(array_data.clone()) {
-        return Ok(matrix);
+    match array_data {
+        ArrayData::CsrMatrix(DynCsrMatrix::F64(matrix)) => Ok(matrix),
+        ArrayData::CsrMatrix(DynCsrMatrix::F32(matrix)) => map_owned_csr(matrix, |x| x as f64),
+        ArrayData::CsrMatrix(DynCsrMatrix::U32(matrix)) => map_owned_csr(matrix, |x| x as f64),
+        other => Err(RedicatError::DataProcessing(format!(
+            "Unsupported array data type for X matrix: {:?}",
+            other.data_type()
+        ))),
     }
+}
 
-    if let Ok(matrix_f32) = CsrMatrix::<f32>::try_from(array_data.clone()) {
-        return convert_f32_to_f64_csr(&matrix_f32);
-    }
-
-    if let Ok(matrix_u32) = CsrMatrix::<u32>::try_from(array_data.clone()) {
-        return convert_u32_to_f64_csr(&matrix_u32);
-    }
-
-    Err(RedicatError::DataProcessing(format!(
-        "Unsupported array data type for X matrix: {:?}",
-        array_data.data_type()
-    )))
+/// Consume an owned CSR so its pattern is moved, not cloned during conversion.
+/// Keep Rust's existing `as` conversion semantics (including NaN/saturation).
+fn map_owned_csr<T, U>(matrix: CsrMatrix<T>, convert: impl Fn(T) -> U) -> Result<CsrMatrix<U>> {
+    let (pattern, values) = matrix.into_pattern_and_values();
+    let values = values.into_iter().map(convert).collect();
+    CsrMatrix::try_from_pattern_and_values(pattern, values)
+        .map_err(|e| RedicatError::DataProcessing(format!("Failed to convert CSR values: {:?}", e)))
 }
 
 fn convert_array_to_csr_u32(array_data: ArrayData) -> Result<CsrMatrix<u32>> {
-    if let Ok(matrix) = CsrMatrix::<u32>::try_from(array_data.clone()) {
-        return Ok(matrix);
+    match array_data {
+        ArrayData::CsrMatrix(DynCsrMatrix::U32(matrix)) => Ok(matrix),
+        ArrayData::CsrMatrix(DynCsrMatrix::F32(matrix)) => map_owned_csr(matrix, |x| x as u32),
+        ArrayData::CsrMatrix(DynCsrMatrix::F64(matrix)) => map_owned_csr(matrix, |x| x as u32),
+        other => Err(RedicatError::DataProcessing(format!(
+            "Unsupported array data type for layer: {:?}",
+            other.data_type()
+        ))),
     }
-
-    if let Ok(matrix_f32) = CsrMatrix::<f32>::try_from(array_data.clone()) {
-        let (row_offsets, col_indices, values) = matrix_f32.csr_data();
-        let values_u32: Vec<u32> = values.iter().map(|&x| x as u32).collect();
-        return CsrMatrix::try_from_csr_data(
-            matrix_f32.nrows(),
-            matrix_f32.ncols(),
-            row_offsets.to_vec(),
-            col_indices.to_vec(),
-            values_u32,
-        )
-        .map_err(|e| {
-            RedicatError::DataProcessing(format!("Failed to convert f32 to u32: {:?}", e))
-        });
-    }
-
-    if let Ok(matrix_f64) = CsrMatrix::<f64>::try_from(array_data.clone()) {
-        let (row_offsets, col_indices, values) = matrix_f64.csr_data();
-        let values_u32: Vec<u32> = values.iter().map(|&x| x as u32).collect();
-        return CsrMatrix::try_from_csr_data(
-            matrix_f64.nrows(),
-            matrix_f64.ncols(),
-            row_offsets.to_vec(),
-            col_indices.to_vec(),
-            values_u32,
-        )
-        .map_err(|e| {
-            RedicatError::DataProcessing(format!("Failed to convert f64 to u32: {:?}", e))
-        });
-    }
-
-    Err(RedicatError::DataProcessing(format!(
-        "Unsupported array data type for layer: {:?}",
-        array_data.data_type()
-    )))
 }
 
 fn estimate_dataframe_size(df: &DataFrame) -> usize {
@@ -920,6 +893,59 @@ pub fn estimate_anndata_memory_usage(adata: &AnnDataContainer) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn owned_conversions_reuse_pattern_and_identity_values() {
+        let matrix = CsrMatrix::try_from_csr_data(
+            2, 4, vec![0, 2, 3], vec![0, 3, 2], vec![0u32, u32::MAX, 16_777_217],
+        ).unwrap();
+        let columns = matrix.col_indices().as_ptr();
+        let values = matrix.values().as_ptr();
+        let matrix = convert_array_to_csr_u32(matrix.into()).unwrap();
+        assert_eq!(matrix.col_indices().as_ptr(), columns);
+        assert_eq!(matrix.values().as_ptr(), values);
+        let converted = convert_array_to_csr_f64(matrix.into()).unwrap();
+        assert_eq!(converted.col_indices().as_ptr(), columns);
+        assert_eq!(converted.values(), &[0.0, u32::MAX as f64, 16_777_217.0]);
+        let values = converted.values().as_ptr();
+        let converted = convert_array_to_csr_f64(converted.into()).unwrap();
+        assert_eq!(converted.values().as_ptr(), values);
+    }
+
+    #[test]
+    fn owned_float_conversions_preserve_legacy_casts_and_explicit_zeros() {
+        let values = vec![-1.5f64, 0.0, 1.9, 16_777_217.0, u32::MAX as f64,
+                          f64::INFINITY, f64::NEG_INFINITY, f64::NAN];
+        let expected: Vec<u32> = values.iter().map(|&x| x as u32).collect();
+        let matrix = CsrMatrix::try_from_csr_data(
+            1, values.len(), vec![0, values.len()], (0..values.len()).collect(), values,
+        ).unwrap();
+        let converted = convert_array_to_csr_u32(matrix.into()).unwrap();
+        assert_eq!(converted.values(), expected);
+        assert_eq!(converted.nnz(), 8);
+        let values = vec![-1.5f32, 0.0, 1.9, 16_777_216.0, f32::INFINITY, f32::NAN];
+        let matrix = CsrMatrix::try_from_csr_data(
+            1, values.len(), vec![0, values.len()], (0..values.len()).collect(), values.clone(),
+        ).unwrap();
+        let converted = convert_array_to_csr_u32(matrix.clone().into()).unwrap();
+        assert_eq!(converted.values(), values.iter().map(|&x| x as u32).collect::<Vec<_>>());
+        let converted = convert_array_to_csr_f64(matrix.into()).unwrap();
+        for (&actual, expected) in converted.values().iter().zip(values) {
+            assert_eq!(actual.to_bits(), (expected as f64).to_bits());
+        }
+    }
+
+    #[test]
+    fn owned_conversions_keep_unsupported_formats_unsupported() {
+        let unsupported: Vec<ArrayData> = vec![
+            CsrMatrix::<u64>::zeros(2, 3).into(),
+            nalgebra_sparse::CscMatrix::<u32>::zeros(2, 3).into(),
+        ];
+        for data in unsupported {
+            assert!(convert_array_to_csr_u32(data.clone()).is_err());
+            assert!(convert_array_to_csr_f64(data).is_err());
+        }
+    }
     use crate::core::sparse::SparseOps;
 
     fn csr_u32(nrows: usize, ncols: usize, triplets: &[(usize, usize, u32)]) -> CsrMatrix<u32> {
@@ -1154,6 +1180,27 @@ mod tests {
     fn test_read_nonexistent_file_returns_error() {
         let result = read_anndata_h5ad("/tmp/definitely_not_exist_redicat_test.h5ad");
         assert!(result.is_err());
+    }
+
+    #[test]
+    fn test_read_without_x_preserves_layers_and_annotations() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("input.h5ad");
+        let path = path.to_str().unwrap();
+        let mut input = AnnDataContainer::new(2, 3);
+        input.layers.insert("alt".to_string(), csr_u32(2, 3, &[(0, 1, 7), (1, 2, 3)]));
+        input.x = Some(convert_u32_to_f64_csr(&input.layers["alt"]).unwrap());
+        write_anndata_h5ad(&mut input, path).unwrap();
+
+        let full = read_anndata_h5ad(path).unwrap();
+        let without_x = read_anndata_h5ad_without_x(path).unwrap();
+        assert!(full.x.is_some());
+        assert!(without_x.x.is_none());
+        assert_eq!(without_x.obs_names, full.obs_names);
+        assert_eq!(without_x.var_names, full.var_names);
+        assert_eq!(without_x.layers, full.layers);
+        assert_eq!(without_x.obs.shape(), full.obs.shape());
+        assert_eq!(without_x.var.shape(), full.var.shape());
     }
 
     // --- conversion helpers ---

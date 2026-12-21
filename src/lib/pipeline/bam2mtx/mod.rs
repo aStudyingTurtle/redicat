@@ -13,8 +13,6 @@
 //! - [`anndata_output`]: AnnData output functionality with performance optimizations
 //! - [`barcode`]: Cell barcode processing functionality
 //! - [`processor`]: Core BAM file processing logic
-//! - [`region_processor`]: Region processor implementation for par_granges
-//! - [`utils`]: Utility functions for bam2mtx processing
 
 pub mod anndata_output;
 pub mod barcode;
