@@ -26,12 +26,14 @@ from __future__ import annotations
 
 import argparse
 import concurrent.futures
+import hashlib
 import itertools
 import json
 import logging
 import math
 import multiprocessing
 import os
+import re
 import shutil
 import sys
 import tempfile
@@ -42,6 +44,11 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 DEFAULT_CHAINS = 4
+DEFAULT_PPC_RATE_TOLERANCE = 0.001
+PPC_FAIL_BELOW = 0.01
+PPC_WARN_BELOW = 0.05
+PPC_PRIMARY_METRICS = ("total_count_bias", "fraction_within_tolerance")
+_REPORT_TITLE = "# Bayesian RNA Editing Analysis Report (Collapsed Dirichlet-Multinomial + Exact Cell-Composition Recovery)"
 __version__ = "0.4.3"
 
 # Only REDICAT-owned schema tokens are translated. Cell IDs, group labels,
@@ -49,6 +56,8 @@ __version__ = "0.4.3"
 _LEGACY_SCHEMA = {
     name: name.replace("scei", "cei") for name in (
         "obs_scei", "pred_scei_mean", "scei_residual",
+        "rep_scei_mean", "rep_scei_lo_95", "rep_scei_hi_95",
+        "scei_delta", "scei_delta_lo_95", "scei_delta_hi_95",
         "obs_scei_nonfinite_prop", "rep_scei_nonfinite_prop",
         "group_mean_scei", "group_scei_contrast", "mean_scei",
         "scei_ge_0p95_prop", "scei_q95", "scei_q99", "top_1pct_scei_mean",
@@ -258,6 +267,9 @@ class PosteriorPredictiveCheckResult:
     loo_pit_alt_marginal_total: Optional[LooPitDiagnostics] = None
     loo_pit_other_marginal_total: Optional[LooPitDiagnostics] = None
     output_plan: Optional["PpcOutputPlan"] = None
+    scorecard: Optional[pd.Series] = None
+    invalid_count_log_likelihood: bool = False
+    figure_sha256: Optional[Dict[Path, str]] = None
 
 
 @dataclass(frozen=True)
@@ -273,10 +285,14 @@ class PpcOutputPlan:
     write_loo_summary_files: bool
     make_basic_plots: bool
     make_full_plots: bool
+    ppc_target: str = "same-cell"
+    ppc_rate_tolerance: float = DEFAULT_PPC_RATE_TOLERANCE
 
     def as_dict(self) -> Dict[str, Any]:
         return {
             "ppc_mode": self.ppc_mode,
+            "ppc_target": self.ppc_target,
+            "ppc_rate_tolerance": self.ppc_rate_tolerance,
             "ppc_plots": self.ppc_plots,
             "loo_pit_mode": self.loo_pit_mode,
             "write_global_summary": self.write_global_summary,
@@ -359,6 +375,7 @@ def build_ppc_output_plan(
         write_loo_summary_files=bool(loo_pit_mode in {"primary", "full"}),
         make_basic_plots=bool(make_basic_plots),
         make_full_plots=bool(make_full_plots),
+        ppc_rate_tolerance=getattr(args, "ppc_rate_tolerance", DEFAULT_PPC_RATE_TOLERANCE),
     )
 
 
@@ -388,24 +405,85 @@ def _managed_ppc_table_names() -> List[str]:
         "ppc_quantile_residuals.csv",
         "ppc_residual_summary.csv",
         "ppc_scorecard.csv",
+        "ppc_same_cell_metrics.csv",
+        "ppc_same_cell_scorecard.csv",
+        "ppc_same_cell_mae_scorecard.csv",
+        "ppc_same_cell_predictions.csv",
+        "ppc_candidate_metrics.csv",
+        "ppc_threshold_sensitivity.csv",
+        "ppc_experiment_log.csv",
         "ppc_output_manifest.json",
         "ppc_stratified_summary.csv",
         "ppc_summary.csv",
     ]
 
 
-def _managed_ppc_figure_patterns() -> List[str]:
-    return ["ppc_*.*", "loo_pit*.*", "pareto_k*.*"]
+def _managed_ppc_figure_names(*, diagnostics: bool) -> set[str]:
+    targets = ("loo_pit_edit_cond_refalt", "loo_pit_alt_marginal_total",
+               "loo_pit_other_marginal_total")
+    prefixes = ("loo_pit", *targets)
+    stems = {f"{prefix}_overview" for prefix in prefixes}
+    stems.add("pareto_k_vs_depth")
+    if diagnostics:
+        strata = ("depth", "others", "group", "batch", "phase", "pareto_k")
+        stems.update(f"{prefix}_stratified_{key}" for prefix in prefixes for key in strata)
+        stems.update(f"{target}_pareto_k_vs_depth" for target in targets)
+    else:
+        stems.update({
+            "ppc_residual_vs_depth", "ppc_residual_by_group", "ppc_edit_vs_other_coupling",
+            "ppc_group_contrast_overview", "ppc_global_scei_distribution",
+            "ppc_global_cei_distribution", "ppc_global_p_other_distribution",
+            "ppc_library_depth_stratified", "ppc_other_library_depth_stratified",
+            "ppc_mt_frac_stratified", "ppc_ribo_frac_stratified", "ppc_phase_stratified",
+            "ppc_stratified_heatmap", "pareto_k_by_group",
+        })
+    return {f"{stem}.{ext}" for stem in stems for ext in ("png", "pdf")}
 
 
 def clean_managed_ppc_outputs(out_dir: Path, figures_dir: Path) -> None:
+    manifest = out_dir / "ppc_output_manifest.json"
+    hashes = {}
+    if manifest.is_file() and not manifest.is_symlink():
+        try:
+            data = json.loads(manifest.read_text(encoding="utf-8"))
+            if isinstance(data, dict) and isinstance(data.get("figure_sha256"), dict):
+                hashes = data["figure_sha256"]
+        except (OSError, ValueError):
+            logging.warning("Could not read %s. Preserving existing PPC figures.", manifest)
+    for role, directory in (("diagnostics", out_dir), ("figures", figures_dir)):
+        tracked = hashes.get(role)
+        if not isinstance(tracked, dict) or directory.is_symlink():
+            continue
+        names = _managed_ppc_figure_names(diagnostics=role == "diagnostics")
+        for name, digest in tracked.items():
+            if re.sub(r"\.redicat-\d+(?=\.(png|pdf)$)", "", name) not in names:
+                continue
+            path = directory / name
+            if (not path.is_symlink() and path.is_file()
+                    and hashlib.sha256(path.read_bytes()).hexdigest() == digest):
+                path.unlink(missing_ok=True)
     for name in _managed_ppc_table_names():
         (out_dir / name).unlink(missing_ok=True)
-    for directory in [out_dir, figures_dir]:
-        for pattern in _managed_ppc_figure_patterns():
-            for path in directory.glob(pattern):
-                if path.is_file() and path.suffix.lower() in {".png", ".pdf"}:
-                    path.unlink(missing_ok=True)
+
+
+def _publish_ppc_figures(source: Path, destination: Path) -> Dict[Path, str]:
+    hashes = {}
+    for path in source.iterdir():
+        if path.suffix not in {".png", ".pdf"}:
+            continue
+        content = path.read_bytes()
+        target = destination / path.name
+        for index in itertools.count(1):
+            try:
+                with target.open("xb") as stream:
+                    stream.write(content)
+                break
+            except FileExistsError:
+                target = destination / f"{path.stem}.redicat-{index}{path.suffix}"
+        if target.name != path.name:
+            logging.warning("Preserved existing %s. Wrote PPC figure to %s.", path.name, target)
+        hashes[target.absolute()] = hashlib.sha256(content).hexdigest()
+    return hashes
 
 
 def clean_managed_prior_predictive_outputs(out_dir: Path, figures_dir: Path) -> None:
@@ -1421,15 +1499,18 @@ def evaluate_convergence(
 
 
 def _ppc_pvalues(
-    replicate_values: np.ndarray, observed_value: float
+    replicate_values: np.ndarray, observed_value: float | np.ndarray
 ) -> Tuple[float, float]:
     rep = np.asarray(replicate_values, dtype=float)
-    rep = rep[np.isfinite(rep)]
-    if rep.size == 0 or not np.isfinite(observed_value):
+    obs = np.asarray(observed_value, dtype=float)
+    if obs.ndim and obs.shape != rep.shape:
+        raise ValueError("Paired PPC statistics must have matching shapes.")
+    valid = np.isfinite(rep) & np.isfinite(obs)
+    if not np.any(valid):
         return np.nan, np.nan
-    p_upper = float(np.mean(rep >= observed_value))
-    p_two_sided = float(min(1.0, 2.0 * min(p_upper, 1.0 - p_upper)))
-    return p_upper, p_two_sided
+    p_upper = float(np.mean(rep >= obs, where=valid))
+    p_lower = float(np.mean(rep <= obs, where=valid))
+    return p_upper, min(1.0, 2.0 * min(p_upper, p_lower))
 
 
 def _ratio_with_nan(
@@ -1739,7 +1820,7 @@ def _compute_psis_reff(
             vals = _flatten_ess_values(ess_ll)
             if vals.size == 0:
                 return None
-            reff = float(np.nanmean(vals) / n_samples)
+            reff = math.fsum(vals) / (vals.size * n_samples)
             if not np.isfinite(reff):
                 return None
             return float(np.clip(reff, 1e-6, 1.0))
@@ -1769,7 +1850,7 @@ def _compute_psis_reff(
         vals = _flatten_ess_values(ess_p)
         if vals.size == 0:
             return 1.0
-        ess_mean = float(np.nanmean(vals))
+        ess_mean = math.fsum(vals) / vals.size
         reff = ess_mean / n_samples
         if not np.isfinite(reff):
             return 1.0
@@ -2050,6 +2131,34 @@ def _plot_pareto_k_vs_depth(
     plt.close(fig)
 
 
+def _discrete_loo_pit(
+    observed: np.ndarray, replicated: np.ndarray, log_weights: np.ndarray,
+    cell_ids: pd.Series, diagnostic_name: str, seed: int,
+) -> np.ndarray:
+    if (observed.shape != (len(cell_ids),) or replicated.ndim != 2
+            or replicated.shape[1] != len(cell_ids) or log_weights.shape != replicated.T.shape):
+        raise ValueError("LOO-PIT counts, weights and cells must align.")
+    uniforms = np.empty(len(cell_ids))
+    for i, cell_id in enumerate(cell_ids):
+        key = f"{seed}\0{diagnostic_name}\0{cell_id}".encode("utf-8")
+        bits = hashlib.blake2b(key, digest_size=6).digest()
+        uniforms[i] = (int.from_bytes(bits, "big") + 0.5) / 2**48
+    pit = np.full(len(cell_ids), np.nan)
+    cell_block = max(1, _STAT_BLOCK_ELEMENTS // max(1, len(replicated)))
+    for start in range(0, len(cell_ids), cell_block):
+        block = slice(start, start + cell_block)
+        obs = observed[block, None]
+        rep = np.ascontiguousarray(replicated[:, block].T)
+        weights = np.exp(log_weights[block], order="C")
+        total = weights.sum(axis=1)
+        below = weights.sum(axis=1, where=rep < obs)
+        tied = weights.sum(axis=1, where=rep == obs)
+        valid = np.isfinite(observed[block]) & np.isfinite(rep).all(axis=1)
+        valid &= np.isfinite(total) & (total > 0)
+        np.divide(below + uniforms[block] * tied, total, out=pit[block], where=valid)
+    return np.clip(pit, 0.0, 1.0)
+
+
 def compute_loo_pit_diagnostics(
     idata: az.InferenceData,
     df: pd.DataFrame,
@@ -2070,6 +2179,7 @@ def compute_loo_pit_diagnostics(
     make_plots: bool = True,
     make_stratified_plots: Optional[bool] = None,
     target_log_likelihood_for_reff: Optional[np.ndarray] = None,
+    seed: int = 2026,
 ) -> Optional[LooPitDiagnostics]:
     if ll_alt.ndim != 2 or ll_alt.shape != rep_alt.shape:
         return None
@@ -2078,9 +2188,7 @@ def compute_loo_pit_diagnostics(
     if make_stratified_plots is None:
         make_stratified_plots = make_plots
 
-    obs_alt_counts = np.asarray(observed_alt)
-    rep_alt_counts = np.asarray(rep_alt)
-    obs_alt = obs_alt_counts.astype(float)
+    obs_alt = np.asarray(observed_alt)
     depth_vals = np.asarray(depth_for_strata, dtype=float)
     if depth_vals.ndim != 1 or depth_vals.shape[0] != obs_alt.shape[0]:
         return None
@@ -2092,15 +2200,10 @@ def compute_loo_pit_diagnostics(
         else "chain_aware_idata"
     )
     log_weights, pareto_k = az.psislw(-ll_alt.T, reff=reff)
-    smoothed_obs, smoothed_rep = az.smooth_data(obs_alt_counts, rep_alt_counts)
-    loo_pit_vals = np.asarray(
-        az.loo_pit(
-            idata=None,
-            y=np.asarray(smoothed_obs, dtype=float),
-            y_hat=np.asarray(smoothed_rep, dtype=float).T,
-            log_weights=np.asarray(log_weights, dtype=float),
-        )
-    ).ravel()
+    loo_pit_vals = _discrete_loo_pit(
+        obs_alt, np.asarray(rep_alt), np.asarray(log_weights, dtype=float),
+        df["cell_id"], diagnostic_name, seed,
+    )
 
     n_total = df["n_total"].to_numpy(dtype=float)
     n_refalt = df["n_refalt"].to_numpy(dtype=float)
@@ -2588,8 +2691,70 @@ def _dm_logpmf_counts_components(
     return term
 
 
+def _invalid_count_log_likelihood(logp: np.ndarray) -> bool:
+    return not np.isfinite(logp).all() or bool(np.any(logp > 1e-6))
+
+
 def run_posterior_predictive_checks(
     model: pm.Model,
+    idata: az.InferenceData,
+    df: pd.DataFrame,
+    args: argparse.Namespace,
+    out_dir: Path,
+    fig_format: str,
+    seed: int,
+    ppc_max_samples: int,
+    dm_alpha_offset: float,
+    cov: EncodedCovariates,
+    *,
+    cell_post: Optional[PosteriorCellSummary] = None,
+) -> PosteriorPredictiveCheckResult:
+    if cell_post is not None:
+        for key in ("cell_id", "n_refalt", "alt"):
+            if not np.array_equal(cell_post.summary_df[key], df[key]):
+                raise ValueError(f"Cell posterior and PPC data differ in {key}.")
+    result = _compute_ppc_diagnostics(
+        idata, df, args, out_dir, fig_format, seed, ppc_max_samples, dm_alpha_offset, cov
+    )
+    if cell_post is None:
+        cell_args = argparse.Namespace(**vars(args))
+        cell_args.seed = seed
+        cell_args.dm_alpha_offset = dm_alpha_offset
+        cell_post = compute_cell_posterior_draws(idata, df, cov, cell_args)
+    result.scorecard = run_same_cell_ppc(
+        cell_post, result, args, out_dir, seed=seed, max_samples=ppc_max_samples
+    )
+    return result
+
+
+def _compute_ppc_diagnostics(
+    idata: az.InferenceData,
+    df: pd.DataFrame,
+    args: argparse.Namespace,
+    out_dir: Path,
+    fig_format: str,
+    seed: int,
+    ppc_max_samples: int,
+    dm_alpha_offset: float,
+    cov: EncodedCovariates,
+) -> PosteriorPredictiveCheckResult:
+    figures_dir = out_dir.parent / "figures"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    figures_dir.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=out_dir) as tmp:
+        staged = Path(tmp) / "diagnostics"
+        result = _generate_ppc_diagnostics(
+            idata, df, args, staged, fig_format, seed, ppc_max_samples, dm_alpha_offset, cov
+        )
+        clean_managed_ppc_outputs(out_dir, figures_dir)
+        result.figure_sha256 = _publish_ppc_figures(staged, out_dir)
+        result.figure_sha256.update(_publish_ppc_figures(Path(tmp) / "figures", figures_dir))
+        for path in staged.glob("*.csv"):
+            path.replace(out_dir / path.name)
+    return result
+
+
+def _generate_ppc_diagnostics(
     idata: az.InferenceData,
     df: pd.DataFrame,
     args: argparse.Namespace,
@@ -2602,9 +2767,9 @@ def run_posterior_predictive_checks(
 ) -> PosteriorPredictiveCheckResult:
     names = OutputNames.from_args(args)
     figures_dir = out_dir.parent / "figures"
-    figures_dir.mkdir(parents=True, exist_ok=True)
+    out_dir.mkdir()
+    figures_dir.mkdir()
     plan = build_ppc_output_plan(args, cov, df)
-    clean_managed_ppc_outputs(out_dir, figures_dir)
     loo_pit_diag: Optional[LooPitDiagnostics] = None
     loo_pit_alt_marginal_total_diag: Optional[LooPitDiagnostics] = None
     loo_pit_other_marginal_total_diag: Optional[LooPitDiagnostics] = None
@@ -2630,21 +2795,14 @@ def run_posterior_predictive_checks(
         preserve_chain_structure=True,
     ).astype(np.int64)
 
-    eta_edit, eta_other_opt = _posterior_eta_linear_predictors(
-        post, rep_idx, df, cov, args, require_other=True
-    )
-    if eta_other_opt is None:
-        raise RuntimeError("Unable to reconstruct eta_other for PPC.")
-    p_edit_obs = sigmoid(eta_edit)
-    p_other_pred = sigmoid(eta_other_opt)
-    p_ref_ppc = (1.0 - p_other_pred) * (1.0 - p_edit_obs)
-    p_alt_ppc = (1.0 - p_other_pred) * p_edit_obs
-    p_oth_ppc = p_other_pred
-    log_kappa = _posterior_log_kappa_predictor(post, rep_idx, df, cov)
-    kappa_dm = np.exp(log_kappa)
-    alpha_ref_ppc = p_ref_ppc * kappa_dm + dm_alpha_offset
-    alpha_alt_ppc = p_alt_ppc * kappa_dm + dm_alpha_offset
-    alpha_other_ppc = p_oth_ppc * kappa_dm + dm_alpha_offset
+    draw_block = max(1, _STAT_BLOCK_ELEMENTS // max(1, len(df)))
+    alpha_args = argparse.Namespace(**vars(args))
+    alpha_args.dm_alpha_offset = dm_alpha_offset
+    alpha_ref_ppc, alpha_alt_ppc, alpha_other_ppc = np.empty((3, len(rep_idx), len(df)))
+    for start in range(0, len(rep_idx), draw_block):
+        block = slice(start, start + draw_block)
+        alpha = _posterior_alpha_for_draws(post, rep_idx[block], df, cov, alpha_args)
+        alpha_ref_ppc[block], alpha_alt_ppc[block], alpha_other_ppc[block] = np.moveaxis(alpha, -1, 0)
     n_total_ppc = df["n_total"].to_numpy(dtype=np.int64)
     chunk_size = max(1, int(getattr(args, "ppc_cell_chunk_size", 5000) or 5000))
     arr = _sample_dm3_counts_vectorized(
@@ -2655,6 +2813,8 @@ def run_posterior_predictive_checks(
         rng=rng,
         chunk_size=chunk_size,
     )
+    if arr.size > _STAT_BLOCK_ELEMENTS and np.issubdtype(arr.dtype, np.integer):
+        arr = arr.astype(np.min_scalar_type(int(n_total_ppc.max())), copy=False)
 
     rep_alt = arr[..., 1]
     rep_ref = arr[..., 0]
@@ -2678,8 +2838,6 @@ def run_posterior_predictive_checks(
     rep_alt_nonfinite, rep_refalt_nonfinite, rep_refalt_nonpositive, _ = (
         _ratio_nonfinite_components(rep_alt, rep_n)
     )
-    rep_ratio_flat = rep_ratio[np.isfinite(rep_ratio)]
-    obs_ratio_finite = obs_ratio[np.isfinite(obs_ratio)]
     obs_other_ratio = obs_oth / np.maximum(obs_total, 1.0)
     rep_other_ratio = rep_oth / np.maximum(obs_total[None, :], 1.0)
     obs_edit_other_corr = _safe_correlation(
@@ -2743,6 +2901,7 @@ def run_posterior_predictive_checks(
             np.mean(~np.isfinite(rep_ratio), axis=1)
         ),
     }
+    del rep_informative, rep_alt_nonfinite, rep_refalt_nonfinite, rep_refalt_nonpositive
 
     low_cut = np.quantile(depth_for_resid, 0.2)
     low_idx = depth_for_resid <= low_cut
@@ -2759,10 +2918,9 @@ def run_posterior_predictive_checks(
         [_ks_2samp_finite(obs_ratio, rr) for rr in rep_ratio], dtype=float
     )
     if rep_ratio.shape[0] >= 2:
-        rolled = np.roll(rep_ratio, shift=-1, axis=0)
         ks_rep_vs_rep = np.array(
             [
-                _ks_2samp_finite(rep_ratio[i], rolled[i])
+                _ks_2samp_finite(rep_ratio[i], rep_ratio[(i + 1) % len(rep_ratio)])
                 for i in range(rep_ratio.shape[0])
             ],
             dtype=float,
@@ -2799,17 +2957,7 @@ def run_posterior_predictive_checks(
         )
 
     ks_obs_stat = _finite_mean(ks_obs_vs_rep)
-    if rep_ratio.shape[0] >= 2 and ks_rep_vs_rep.shape[0] == ks_obs_vs_rep.shape[0]:
-        pair_mask = np.isfinite(ks_rep_vs_rep) & np.isfinite(ks_obs_vs_rep)
-        if np.any(pair_mask):
-            ks_upper = float(
-                np.mean(ks_rep_vs_rep[pair_mask] >= ks_obs_vs_rep[pair_mask])
-            )
-            ks_two = float(min(1.0, 2.0 * min(ks_upper, 1.0 - ks_upper)))
-        else:
-            ks_upper, ks_two = np.nan, np.nan
-    else:
-        ks_upper, ks_two = _ppc_pvalues(ks_rep_vs_rep, ks_obs_stat)
+    ks_upper, ks_two = _ppc_pvalues(ks_rep_vs_rep, ks_obs_vs_rep)
     rows.append(
         {
             "statistic": "ks_obs_vs_rep",
@@ -2958,35 +3106,46 @@ def run_posterior_predictive_checks(
         fig.savefig(names.path(figures_dir / f"ppc_edit_vs_other_coupling.{fig_format}"))
         plt.close(fig)
 
-    ll_target: Optional[np.ndarray] = None
-    ll_full: Optional[np.ndarray] = None
+    invalid_count_log_likelihood = False
     ll_edit_cond_refalt: Optional[np.ndarray] = None
     rep_alt_edit_cond_refalt: Optional[np.ndarray] = None
     if hasattr(idata, "log_likelihood") and "counts_obs" in idata.log_likelihood:
         ll_da = np.asarray(idata.log_likelihood["counts_obs"])
         ll_full = ll_da.reshape((-1,) + ll_da.shape[2:])
-        ll_target = ll_full[rep_idx]
-
-    if ll_target is not None:
-        obs_dev = -2.0 * ll_target.reshape(ll_target.shape[0], -1).sum(axis=1)
-        logp_rep = _dm_logpmf_counts_components(
-            arr,
-            alpha_ref=alpha_ref_ppc,
-            alpha_alt=alpha_alt_ppc,
-            alpha_other=alpha_other_ppc,
+        invalid_count_log_likelihood = any(
+            _invalid_count_log_likelihood(ll_full[start:start + draw_block])
+            for start in range(0, len(ll_full), draw_block)
         )
-        rep_dev = -2.0 * np.sum(logp_rep, axis=1)
+        obs_dev, rep_dev = np.empty((2, len(rep_idx)))
+        for start in range(0, len(rep_idx), draw_block):
+            block = slice(start, start + draw_block)
+            ll_target = ll_full[rep_idx[block]]
+            obs_dev[block] = -2.0 * ll_target.reshape(len(ll_target), -1).sum(axis=1)
+            logp_rep = _dm_logpmf_counts_components(
+                arr[block],
+                alpha_ref=alpha_ref_ppc[block],
+                alpha_alt=alpha_alt_ppc[block],
+                alpha_other=alpha_other_ppc[block],
+            )
+            if not invalid_count_log_likelihood:
+                invalid_count_log_likelihood = _invalid_count_log_likelihood(logp_rep)
+            rep_dev[block] = -2.0 * np.sum(logp_rep, axis=1)
+        rep_alt = rep_alt.copy()
+        del arr, rep_ref, rep_oth
         obs_alt_row = obs_alt[None, :]
         n_refalt = df["n_refalt"].to_numpy(dtype=np.int64)
         n_total = df["n_total"].to_numpy(dtype=np.int64)
         loo_pit_mode = str(getattr(args, "loo_pit_mode", "primary"))
         if loo_pit_mode != "none":
-            ll_edit_cond_refalt = _betabinom_logpmf_success(
-                success_count=obs_alt_row,
-                n_trials=n_refalt[None, :],
-                alpha_success=alpha_alt_ppc,
-                alpha_failure=alpha_ref_ppc,
-            )
+            ll_edit_cond_refalt = np.empty_like(alpha_alt_ppc)
+            for start in range(0, len(rep_idx), draw_block):
+                block = slice(start, start + draw_block)
+                ll_edit_cond_refalt[block] = _betabinom_logpmf_success(
+                    success_count=obs_alt_row,
+                    n_trials=n_refalt[None, :],
+                    alpha_success=alpha_alt_ppc[block],
+                    alpha_failure=alpha_ref_ppc[block],
+                )
             rng_loo = np.random.default_rng(seed)
             rep_alt_edit_cond_refalt = _sample_betabinom_success(
                 n_trials=n_refalt,
@@ -3020,8 +3179,8 @@ def run_posterior_predictive_checks(
                     rng=rng_loo,
                 )
 
-        p_upper = float(np.mean(rep_dev >= obs_dev))
-        p_two = float(min(1.0, 2.0 * min(p_upper, 1.0 - p_upper)))
+        del alpha_ref_ppc, alpha_alt_ppc, alpha_other_ppc
+        p_upper, p_two = _ppc_pvalues(rep_dev, obs_dev)
         rows.append(
             {
                 "statistic": "deviance_target",
@@ -3078,6 +3237,7 @@ def run_posterior_predictive_checks(
                     make_plots=primary_loo_overview,
                     make_stratified_plots=full_loo_plots,
                     target_log_likelihood_for_reff=ll_edit_reff,
+                    seed=seed,
                 )
                 if primary_loo_overview and loo_pit_diag is not None:
                     _plot_loo_pit_overall(
@@ -3105,6 +3265,7 @@ def run_posterior_predictive_checks(
                     make_plots=full_loo_plots,
                     make_stratified_plots=full_loo_plots,
                     target_log_likelihood_for_reff=ll_alt_marginal_reff,
+                    seed=seed,
                 )
             if (
                 ll_other_marginal_total is not None
@@ -3129,6 +3290,7 @@ def run_posterior_predictive_checks(
                     make_plots=full_loo_plots,
                     make_stratified_plots=full_loo_plots,
                     target_log_likelihood_for_reff=ll_other_marginal_reff,
+                    seed=seed,
                 )
             _append_loo_pit_calibration_rows(loo_pit_rows, loo_pit_diag)
             _append_loo_pit_calibration_rows(
@@ -3165,57 +3327,25 @@ def run_posterior_predictive_checks(
         loo_cal_df["ranking_eligible"] = loo_cal_df["pareto_k_status"] != "unreliable"
         names.table(loo_cal_df).to_csv(names.path(out_dir / "loo_pit_calibration_summary.csv"), index=False)
 
-    def _status_from_pvalue(p: float, *, primary: bool = False) -> str:
-        if not np.isfinite(p):
-            return "ok"
-        # Callers pass two-sided p-values: values near one are central, not extreme.
-        if p < 0.01:
-            return "fail"
-        if p < 0.05:
-            return "warning"
-        return "ok"
-
-    metric_category = {
-        "mean_ratio": "primary",
-        "var_ratio": "primary",
-        "tail_q95": "primary",
-        "tail_q99": "primary",
-        "zero_prop": "primary",
-        "mean_other_ratio": "primary",
-        "var_other_ratio": "primary",
-        "tail_q95_other_ratio": "primary",
-        "tail_q99_other_ratio": "primary",
-        "edit_other_spearman": "secondary",
-        "obs_scei_nonfinite_prop": "monitor",
-        "rep_scei_nonfinite_prop": "monitor",
-        "refalt_zero_prop": "monitor",
-    }
-    global_summary = ppc_df.copy()
-    global_summary["ppc_mode"] = plan.ppc_mode
-    global_summary["scope"] = "global"
-    global_summary["category"] = global_summary["statistic"].map(metric_category).fillna("secondary")
-    global_summary["status"] = [
-        _status_from_pvalue(float(p), primary=(cat == "primary"))
-        for p, cat in zip(
-            global_summary["ppc_pvalue_two_sided"].fillna(np.nan),
-            global_summary["category"],
-        )
-    ]
+    global_summary = ppc_df.assign(ppc_mode=plan.ppc_mode, scope="global")
     names.table(global_summary).to_csv(names.path(out_dir / "ppc_global_summary.csv"), index=False)
 
     group_rows: List[Dict[str, Any]] = []
     contrast_rows: List[Dict[str, Any]] = []
-    group_labels = list(cov.group_labels)
-    for group_label in group_labels:
+    group_means: Dict[Tuple[str, str], Tuple[float, np.ndarray]] = {}
+    group_labels = []
+    for group_label in cov.group_labels:
         mask = df["_group"].to_numpy() == group_label
         if not np.any(mask):
             continue
+        group_labels.append(group_label)
         for metric_name, obs_values, rep_values in [
             ("group_mean_scei", obs_ratio, rep_ratio),
             ("group_mean_p_other", obs_other_ratio, rep_other_ratio),
         ]:
             obs_val = _safe_nanmean_1d(obs_values[mask]) if metric_name.endswith("scei") else float(np.mean(obs_values[mask]))
             rep_val = _rowwise_masked_nanmean(rep_values, mask) if metric_name.endswith("scei") else rep_values[:, mask].mean(axis=1)
+            group_means[group_label, metric_name] = (obs_val, rep_val)
             _, p_two = _ppc_pvalues(rep_val, obs_val)
             group_rows.append(
                 {
@@ -3227,26 +3357,20 @@ def run_posterior_predictive_checks(
                     "rep_mean": _finite_mean(rep_val),
                     "rep_sd": _finite_sd(rep_val),
                     "ppc_pvalue_two_sided": p_two,
-                    "category": "primary",
-                    "status": _status_from_pvalue(p_two, primary=True),
                 }
             )
     names.table(pd.DataFrame(group_rows)).to_csv(names.path(out_dir / "ppc_group_summary.csv"), index=False)
 
     if len(group_labels) >= 2:
         for g1, g2 in itertools.combinations(group_labels, 2):
-            m1 = df["_group"].to_numpy() == g1
-            m2 = df["_group"].to_numpy() == g2
-            for metric_name, obs_values, rep_values in [
-                ("group_scei_contrast", obs_ratio, rep_ratio),
-                ("group_p_other_contrast", obs_other_ratio, rep_other_ratio),
+            for metric_name, mean_name in [
+                ("group_scei_contrast", "group_mean_scei"),
+                ("group_p_other_contrast", "group_mean_p_other"),
             ]:
-                if metric_name == "group_scei_contrast":
-                    obs_delta = _safe_nanmean_1d(obs_values[m1]) - _safe_nanmean_1d(obs_values[m2])
-                    rep_delta = _rowwise_masked_nanmean(rep_values, m1) - _rowwise_masked_nanmean(rep_values, m2)
-                else:
-                    obs_delta = float(np.mean(obs_values[m1]) - np.mean(obs_values[m2]))
-                    rep_delta = rep_values[:, m1].mean(axis=1) - rep_values[:, m2].mean(axis=1)
+                obs1, rep1 = group_means[g1, mean_name]
+                obs2, rep2 = group_means[g2, mean_name]
+                obs_delta = obs1 - obs2
+                rep_delta = rep1 - rep2
                 _, p_two = _ppc_pvalues(rep_delta, obs_delta)
                 contrast_rows.append(
                     {
@@ -3257,22 +3381,29 @@ def run_posterior_predictive_checks(
                         "rep_mean": _finite_mean(rep_delta),
                         "rep_sd": _finite_sd(rep_delta),
                         "ppc_pvalue_two_sided": p_two,
-                        "category": "primary",
-                        "status": _status_from_pvalue(p_two, primary=True),
                     }
                 )
     contrast_df_ppc = pd.DataFrame(contrast_rows)
     names.table(contrast_df_ppc).to_csv(names.path(out_dir / "ppc_group_contrast_summary.csv"), index=False)
     if plan.make_basic_plots and not contrast_df_ppc.empty:
-        fig, ax = plt.subplots(figsize=(max(7.0, 0.45 * len(contrast_df_ppc)), 4.5))
         plot_df = names.table(contrast_df_ppc).copy()
-        plot_df["label"] = plot_df["contrast"] + "\n" + plot_df["metric"]
-        colors = np.where(plot_df["status"].eq("fail"), "#E45756", "#4C78A8")
-        ax.bar(np.arange(len(plot_df)), plot_df["observed"], color=colors, alpha=0.8)
-        ax.axhline(0.0, color="black", linewidth=0.8)
-        ax.set_xticks(np.arange(len(plot_df)))
-        ax.set_xticklabels(plot_df["label"], rotation=45, ha="right")
-        ax.set_ylabel("Observed contrast")
+        if len(plot_df) <= 40:
+            fig, ax = plt.subplots(figsize=(max(7.0, 0.45 * len(plot_df)), 4.5))
+            labels = plot_df["contrast"] + "\n" + plot_df["metric"]
+            ax.bar(np.arange(len(plot_df)), plot_df["observed"], color="#4C78A8", alpha=0.8)
+            ax.axhline(0.0, color="black", linewidth=0.8)
+            ax.set_xticks(np.arange(len(plot_df)))
+            ax.set_xticklabels(labels, rotation=45, ha="right")
+            ax.set_ylabel("Observed contrast")
+        else:
+            fig, ax = plt.subplots(figsize=(7.0, 5.5))
+            for metric, points in plot_df.groupby("metric", sort=False):
+                ax.scatter(points["observed"], points["rep_mean"], s=8, alpha=0.4,
+                           label=metric, rasterized=True)
+            ax.axline((0, 0), slope=1, color="black", linewidth=0.8, linestyle="--")
+            ax.set_xlabel("Observed contrast")
+            ax.set_ylabel("Mean predicted contrast")
+            ax.legend()
         ax.set_title("Group Contrast PPC Overview")
         fig.tight_layout()
         fig.savefig(names.path(figures_dir / f"ppc_group_contrast_overview.{fig_format}"))
@@ -3287,7 +3418,7 @@ def run_posterior_predictive_checks(
     boundary_rows = []
     for metric_name, obs_bool, rep_bool in boundary_specs:
         obs_val = float(np.nanmean(obs_bool.astype(float)))
-        rep_val = np.nanmean(rep_bool.astype(float), axis=1)
+        rep_val = np.mean(rep_bool, axis=1)
         _, p_two = _ppc_pvalues(rep_val, obs_val)
         boundary_rows.append(
             {
@@ -3297,8 +3428,6 @@ def run_posterior_predictive_checks(
                 "rep_mean": _finite_mean(rep_val),
                 "rep_sd": _finite_sd(rep_val),
                 "ppc_pvalue_two_sided": p_two,
-                "category": "primary" if metric_name == "alt_zero_prop" else "secondary",
-                "status": _status_from_pvalue(p_two, primary=(metric_name == "alt_zero_prop")),
             }
         )
     for q_index, q in enumerate([0.95, 0.99]):
@@ -3317,8 +3446,6 @@ def run_posterior_predictive_checks(
                     "rep_mean": _finite_mean(rep_val),
                     "rep_sd": _finite_sd(rep_val),
                     "ppc_pvalue_two_sided": p_two,
-                    "category": "primary",
-                    "status": _status_from_pvalue(p_two, primary=True),
                 }
             )
     for metric_name, obs_values, rep_values, rep_quantiles in [
@@ -3345,120 +3472,13 @@ def run_posterior_predictive_checks(
                 "rep_mean": _finite_mean(rep_val),
                 "rep_sd": _finite_sd(rep_val),
                 "ppc_pvalue_two_sided": p_two,
-                "category": "secondary",
-                "status": _status_from_pvalue(p_two),
             }
         )
     names.table(pd.DataFrame(boundary_rows)).to_csv(names.path(out_dir / "ppc_boundary_tail_summary.csv"), index=False)
 
-    score_metric_rows = global_summary.loc[global_summary["category"].isin(["primary", "secondary"])].copy()
-    if group_rows:
-        score_metric_rows = pd.concat([score_metric_rows, pd.DataFrame(group_rows).rename(columns={"metric": "statistic"})], ignore_index=True, sort=False)
-    if contrast_rows:
-        score_metric_rows = pd.concat([score_metric_rows, pd.DataFrame(contrast_rows).rename(columns={"metric": "statistic"})], ignore_index=True, sort=False)
-    if boundary_rows:
-        score_metric_rows = pd.concat([score_metric_rows, pd.DataFrame(boundary_rows).rename(columns={"metric": "statistic"})], ignore_index=True, sort=False)
-
-    loo_summaries = [
-        diag.summary_df.iloc[0]
-        for diag in [loo_pit_diag, loo_pit_alt_marginal_total_diag, loo_pit_other_marginal_total_diag]
-        if diag is not None and not diag.summary_df.empty
-    ]
-    loo_score_rows: List[Dict[str, Any]] = []
-    for diag in [loo_pit_diag, loo_pit_alt_marginal_total_diag, loo_pit_other_marginal_total_diag]:
-        if diag is None or diag.summary_df.empty:
-            continue
-        r = diag.summary_df.iloc[0]
-        n_gt_1 = int(r.get("n_pareto_k_gt_1p0", 0))
-        n_gt_07 = int(r.get("n_pareto_k_gt_0p7", 0))
-        if n_gt_1 > 0:
-            loo_status = "unreliable"
-        elif n_gt_07 > 0:
-            loo_status = "caution"
-        else:
-            ks = float(r.get("ks_stat", np.nan))
-            loo_status = "warning" if np.isfinite(ks) and ks > 0.15 else "ok"
-        loo_score_rows.append(
-            {
-                "statistic": f"{diag.name}_ks",
-                "scope": "loo_pit",
-                "stratum": str(r.get("conditioning", "")),
-                "observed": float(r.get("ks_stat", np.nan)),
-                "rep_mean": np.nan,
-                "ppc_pvalue_two_sided": np.nan,
-                "category": "primary"
-                if diag.name in {"loo_pit_edit_cond_refalt", "loo_pit_other_marginal_total"}
-                else "secondary",
-                "status": loo_status,
-                "ranking_eligible": bool(n_gt_1 == 0),
-                "boundary_excess": float(r.get("boundary_excess", np.nan)),
-                "center_mass": float(r.get("center_mass", np.nan)),
-                "pareto_k_max": float(r.get("pareto_k_max", np.nan)),
-                "n_pareto_k_gt_0p7": n_gt_07,
-                "n_pareto_k_gt_1p0": n_gt_1,
-            }
-        )
-    if loo_score_rows:
-        score_metric_rows = pd.concat(
-            [score_metric_rows, pd.DataFrame(loo_score_rows)],
-            ignore_index=True,
-            sort=False,
-        )
-    pareto_k_max = max([float(r.get("pareto_k_max", np.nan)) for r in loo_summaries if np.isfinite(float(r.get("pareto_k_max", np.nan)))] or [np.nan])
-    n_k07 = int(sum(int(r.get("n_pareto_k_gt_0p7", 0)) for r in loo_summaries))
-    n_k10 = int(sum(int(r.get("n_pareto_k_gt_1p0", 0)) for r in loo_summaries))
-    loo_worst_ks = max([float(r.get("ks_stat", np.nan)) for r in loo_summaries if np.isfinite(float(r.get("ks_stat", np.nan)))] or [np.nan])
-    primary = score_metric_rows.loc[score_metric_rows.get("category", "") == "primary"]
-    secondary = score_metric_rows.loc[score_metric_rows.get("category", "") == "secondary"]
-    worst_df = score_metric_rows.copy()
-    severity = {"unreliable": 4, "fail": 3, "caution": 2, "warning": 2, "ok": 1}
-    worst_df["_severity"] = worst_df["status"].map(severity).fillna(0)
-    worst_row = worst_df.sort_values("_severity", ascending=False).head(1)
-    def _worst_value(key: str, default: str = "") -> str:
-        if worst_row.empty:
-            return default
-        value = worst_row.iloc[0].get(key, default)
-        if pd.isna(value):
-            return default
-        return str(value)
-
-    overall_status = "unreliable" if n_k10 > 0 else ("fail" if int((primary["status"] == "fail").sum()) > 0 else ("warning" if (n_k07 > 0 or int(primary["status"].isin(["warning", "caution"]).sum()) > 0) else "ok"))
-    ppc_scorecard = pd.DataFrame(
-        [
-            {
-                "ppc_mode": plan.ppc_mode,
-                "n_cells_total": int(len(df)),
-                "n_cells_used": int(len(df)),
-                "n_replicates": int(rep_alt.shape[0]),
-                "n_primary_metrics": int(len(primary)),
-                "n_primary_warning": int(primary["status"].isin(["warning", "caution"]).sum()),
-                "n_primary_fail": int((primary["status"] == "fail").sum()),
-                "primary_fail_rate": float((primary["status"] == "fail").mean()) if len(primary) else 0.0,
-                "n_secondary_metrics": int(len(secondary)),
-                "n_secondary_warning": int(secondary["status"].isin(["warning", "caution"]).sum()) if len(secondary) else 0,
-                "n_secondary_fail": int((secondary["status"] == "fail").sum()) if len(secondary) else 0,
-                "loo_pit_worst_ks": loo_worst_ks,
-                "pareto_k_max": pareto_k_max,
-                "n_pareto_k_gt_0p7": n_k07,
-                "n_pareto_k_gt_1p0": n_k10,
-                "worst_metric": _worst_value("statistic"),
-                "worst_scope": _worst_value("scope", "global"),
-                "worst_stratum": _worst_value("group", _worst_value("contrast")),
-                "worst_status": _worst_value("status"),
-                "overall_status": overall_status,
-            }
-        ]
-    )
-    names.table(ppc_scorecard).to_csv(names.path(out_dir / "ppc_scorecard.csv"), index=False)
-    logging.info(
-        "PPC scorecard: status=%s primary_fail=%d primary_warning=%d worst=%s",
-        overall_status,
-        int(ppc_scorecard.loc[0, "n_primary_fail"]),
-        int(ppc_scorecard.loc[0, "n_primary_warning"]),
-        str(ppc_scorecard.loc[0, "worst_metric"]),
-    )
-
     if plan.make_basic_plots:
+        rep_ratio_flat = rep_ratio[np.isfinite(rep_ratio)]
+        obs_ratio_finite = obs_ratio[np.isfinite(obs_ratio)]
         fig, ax = plt.subplots(figsize=(7, 4))
         if rep_ratio_flat.size > 0:
             ax.hist(
@@ -3792,7 +3812,6 @@ def run_posterior_predictive_checks(
                             "rep_mean": _finite_mean(rep_val),
                             "rep_sd": _finite_sd(rep_val),
                             "ppc_pvalue_two_sided": p_two,
-                            "status": _status_from_pvalue(p_two),
                         }
                     )
 
@@ -3867,39 +3886,253 @@ def run_posterior_predictive_checks(
             ]
         )).to_csv(names.path(out_dir / "ppc_residual_summary.csv"), index=False)
 
-    manifest = {
-        "output_plan": plan.as_dict(),
-        "diagnostics": sorted(
-            path.name
-            for path in out_dir.iterdir()
-            if path.is_file()
-            and (
-                path.name.startswith("ppc_")
-                or path.name.startswith("loo_pit")
-                or path.name.startswith("pareto_k")
-            )
-        ),
-        "figures": sorted(
-            path.name
-            for path in figures_dir.iterdir()
-            if path.is_file()
-            and (
-                path.name.startswith("ppc_")
-                or path.name.startswith("loo_pit")
-                or path.name.startswith("pareto_k")
-            )
-        ),
-    }
-    with open(out_dir / "ppc_output_manifest.json", "w", encoding="utf-8") as f:
-        json.dump(manifest, f, indent=2)
-
     return PosteriorPredictiveCheckResult(
         summary_df=ppc_df,
         loo_pit=loo_pit_diag,
         loo_pit_alt_marginal_total=loo_pit_alt_marginal_total_diag,
         loo_pit_other_marginal_total=loo_pit_other_marginal_total_diag,
         output_plan=plan,
+        invalid_count_log_likelihood=invalid_count_log_likelihood,
     )
+
+
+def _write_ppc_manifest(
+    plan: PpcOutputPlan, out_dir: Path, figures_dir: Path,
+    figure_sha256: Optional[Dict[Path, str]] = None,
+) -> None:
+    hashes = {
+        role: {
+            path.name: digest for path, digest in (figure_sha256 or {}).items()
+            if path.parent == directory.absolute() and not path.is_symlink() and path.is_file()
+        }
+        for role, directory in (("diagnostics", out_dir), ("figures", figures_dir))
+    }
+    diagnostics = set(_managed_ppc_table_names()) | hashes["diagnostics"].keys()
+    diagnostics.discard("ppc_output_manifest.json")
+    manifest = {
+        "output_plan": plan.as_dict(),
+        "figure_sha256": hashes,
+        "diagnostics": sorted(
+            path.name
+            for path in out_dir.iterdir()
+            if path.name in diagnostics and not path.is_symlink() and path.is_file()
+        ),
+        "figures": sorted(hashes["figures"]),
+    }
+    with open(out_dir / "ppc_output_manifest.json", "w", encoding="utf-8") as f:
+        json.dump(manifest, f, indent=2)
+
+
+def _paired_ppc_summary(observed: np.ndarray, replicated: np.ndarray) -> Dict[str, Any]:
+    obs = np.asarray(observed, dtype=float)
+    rep = np.asarray(replicated, dtype=float)
+    if obs.ndim != 1 or obs.shape != rep.shape:
+        raise ValueError("Paired PPC discrepancies must have matching one-dimensional shapes.")
+    finite = np.isfinite(obs) & np.isfinite(rep)
+    obs, rep = obs[finite], rep[finite]
+    n = len(obs)
+    p_upper, p_two = _ppc_pvalues(rep, obs)
+    return {
+        "n_pairs": n,
+        "n_missing": int(finite.size - n),
+        "n_ties": int(np.count_nonzero(rep == obs)),
+        "observed_mean": float(obs.mean()) if n else np.nan,
+        "rep_mean": float(rep.mean()) if n else np.nan,
+        "ppc_pvalue_upper": p_upper,
+        "ppc_pvalue_lower": float(np.mean(rep <= obs)) if n else np.nan,
+        "ppc_pvalue_two_sided": p_two,
+    }
+
+
+def _same_cell_discrepancies(
+    counts: np.ndarray, depth: np.ndarray, p: np.ndarray, rate_tolerance: float,
+) -> Tuple[float, float, float]:
+    expected = depth * p
+    errors = np.abs((counts - expected) / depth)
+    return (
+        float(counts.sum()) - float(expected.sum()),
+        float(np.mean(errors <= rate_tolerance)),
+        float(errors.mean()),
+    )
+
+
+def _same_cell_replicates(
+    cell_post: PosteriorCellSummary, *, seed: int, max_samples: int, chunk_size: int,
+    rate_tolerance: float = DEFAULT_PPC_RATE_TOLERANCE,
+) -> Tuple[pd.DataFrame, pd.DataFrame]:
+    cells = cell_post.summary_df
+    draws = cell_post.draws
+    if draws.ndim != 2 or draws.shape[1] != len(cells) or not draws.shape[0]:
+        raise ValueError("Cell posterior draws must have shape (draws, cells).")
+    if max_samples < 1 or chunk_size < 1:
+        raise ValueError("Same-cell PPC requires positive sample and chunk sizes.")
+    if not 0 < rate_tolerance < 1:
+        raise ValueError("PPC rate tolerance must be strictly between 0 and 1.")
+    y = cells["alt"].to_numpy(dtype=np.int64)
+    n = cells["n_refalt"].to_numpy(dtype=np.int64)
+    informative = n > 0
+    if not informative.any() or np.any(y < 0) or np.any(y > n):
+        raise ValueError("Same-cell PPC requires 0 <= alt <= ref+alt and at least one positive depth.")
+
+    selection, simulation = np.random.SeedSequence([seed, 439]).spawn(2)
+    k = min(max_samples, len(draws))
+    indices = np.arange(k) if k == len(draws) else np.sort(
+        np.random.default_rng(selection).choice(len(draws), k, replace=False)
+    )
+    rng = np.random.default_rng(simulation)
+    rep = np.empty((k, len(n)), dtype=np.min_scalar_type(int(n.max())))
+    avg = np.empty(len(n))
+    limits = np.empty((2, len(n)), dtype=np.int64)
+    for start in range(0, len(n), chunk_size):
+        block = slice(start, min(start + chunk_size, len(n)))
+        p = np.ascontiguousarray(draws[indices, block].T)
+        if not np.all(np.isfinite(p)) or np.any((p < 0) | (p > 1)):
+            raise ValueError("Invalid posterior scEI probability in same-cell PPC.")
+        simulated = rng.binomial(n[block, None], p)
+        rep[:, block] = simulated.T
+        avg[block] = simulated.mean(axis=1)
+        limits[:, block] = np.quantile(
+            simulated, [0.025, 0.975], axis=1, method="inverted_cdf"
+        )
+
+    posterior_cols = ["p_edit_mean", "p_edit_sd", "p_edit_hdi_2p5", "p_edit_hdi_97p5"]
+    prediction_cols = ["cell_id", "group", "n_refalt", "alt"]
+    prediction_cols.extend(key for key in posterior_cols if key in cells)
+    predictions = cells[prediction_cols].copy()
+    rate_depth = np.where(informative, n, np.nan)
+    predictions["obs_scei"] = y / rate_depth
+    predictions["rep_alt_mean"] = avg
+    predictions["rep_alt_lo_95"], predictions["rep_alt_hi_95"] = limits
+    predictions["rep_scei_mean"] = avg / rate_depth
+    predictions["rep_scei_lo_95"], predictions["rep_scei_hi_95"] = limits / rate_depth
+    predictions["alt_delta"] = avg - y
+    predictions["alt_delta_lo_95"], predictions["alt_delta_hi_95"] = limits - y
+    predictions["scei_delta"] = (avg - y) / rate_depth
+    predictions["scei_delta_lo_95"], predictions["scei_delta_hi_95"] = (limits - y) / rate_depth
+    predictions["within_interval_95"] = (y >= limits[0]) & (y <= limits[1])
+
+    if not informative.all():
+        y, n = y[informative], n[informative]
+        draws, rep = draws[:, informative], rep[:, informative]
+    metric_names = (*PPC_PRIMARY_METRICS, "mean_absolute_error")
+    obs_stats = np.empty((k, len(metric_names)))
+    rep_stats = np.empty_like(obs_stats)
+    for i, idx in enumerate(indices):
+        obs_stats[i] = _same_cell_discrepancies(y, n, draws[idx], rate_tolerance)
+        rep_stats[i] = _same_cell_discrepancies(rep[i], n, draws[idx], rate_tolerance)
+    metrics = pd.DataFrame([
+        {
+            "metric": name,
+            "primary": name in PPC_PRIMARY_METRICS,
+            **_paired_ppc_summary(obs_stats[:, j], rep_stats[:, j]),
+        }
+        for j, name in enumerate(metric_names)
+    ])
+    metrics.loc[metrics.metric == "fraction_within_tolerance", "rate_tolerance"] = rate_tolerance
+    return predictions, metrics
+
+
+def _same_cell_calibration(
+    loo: Optional[LooPitDiagnostics], cell_ids: Optional[pd.Series] = None,
+) -> Dict[str, Any]:
+    row = loo.summary_df.iloc[0] if loo is not None and not loo.summary_df.empty else {}
+    ks = float(row.get("ks_stat", np.nan))
+    k = float(row.get("pareto_k_max", np.nan))
+    incomplete = not np.isfinite(ks) or not np.isfinite(k)
+    if cell_ids is not None:
+        points = loo.pointwise_df if loo is not None else pd.DataFrame()
+        incomplete = incomplete or (
+            not {"cell_id", "loo_pit", "pareto_k"}.issubset(points)
+            or not np.array_equal(points["cell_id"], cell_ids)
+            or not np.isfinite(points[["loo_pit", "pareto_k"]].to_numpy()).all()
+        )
+    if incomplete or k > 1.0:
+        status = "unreliable"
+    elif k > 0.7 or ks > 0.15:
+        status = "warning"
+    else:
+        status = "ok"
+    return {"loo_status": status, "pareto_k_max": k, "loo_pit_ks": ks,
+            "loo_incomplete": incomplete}
+
+
+def _ppc_metric_status(metric: pd.Series) -> str:
+    p = metric.ppc_pvalue_two_sided
+    if metric.n_missing or metric.n_pairs < 2 or not 0 <= p <= 1:
+        return "unreliable"
+    if p < PPC_FAIL_BELOW:
+        return "fail"
+    if p < PPC_WARN_BELOW:
+        return "warning"
+    return "ok"
+
+
+def run_same_cell_ppc(
+    cell_post: PosteriorCellSummary, ppc_result: PosteriorPredictiveCheckResult,
+    args: argparse.Namespace, out_dir: Path, *, seed: Optional[int] = None,
+    max_samples: Optional[int] = None,
+) -> pd.Series:
+    plan = ppc_result.output_plan
+    if plan is None or plan.ppc_target != "same-cell":
+        raise ValueError("Expected a same-cell PPC output plan.")
+    figures_dir = out_dir.parent / "figures"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    figures_dir.mkdir(parents=True, exist_ok=True)
+    seed = args.seed if seed is None else seed
+    max_samples = args.ppc_max_samples if max_samples is None else max_samples
+    predictions, metrics = _same_cell_replicates(
+        cell_post, seed=seed, max_samples=max_samples,
+        chunk_size=getattr(args, "ppc_cell_chunk_size", 5000),
+        rate_tolerance=plan.ppc_rate_tolerance,
+    )
+    calibration = _same_cell_calibration(ppc_result.loo_pit, predictions.cell_id)
+    indexed = metrics.set_index("metric")
+    bias, error = PPC_PRIMARY_METRICS
+    bias_status, error_status = (_ppc_metric_status(indexed.loc[key]) for key in PPC_PRIMARY_METRICS)
+    primary = [bias_status, error_status]
+    flags = [*primary, calibration["loo_status"]]
+    if ppc_result.invalid_count_log_likelihood:
+        flags.append("unreliable")
+        logging.warning("Invalid count log likelihood in PPC draws. Check numerical stability.")
+    overall = next(s for s in ("unreliable", "fail", "warning", "ok") if s in flags)
+    informative = predictions.n_refalt > 0
+    card = pd.Series({
+        "target": plan.ppc_target,
+        "ppc_mode": plan.ppc_mode,
+        "post_hoc": True,
+        "n_cells": len(predictions),
+        "n_cells_used": int(informative.sum()),
+        "n_replicates": min(len(cell_post.draws), max_samples),
+        "seed": seed,
+        "rate_tolerance": plan.ppc_rate_tolerance,
+        "bias_metric": bias,
+        "error_metric": error,
+        "bias_pvalue": indexed.at[bias, "ppc_pvalue_two_sided"],
+        "error_pvalue": indexed.at[error, "ppc_pvalue_two_sided"],
+        "fail_below": PPC_FAIL_BELOW,
+        "warn_below": PPC_WARN_BELOW,
+        "bias_status": bias_status,
+        "error_status": error_status,
+        **calibration,
+        "invalid_count_log_likelihood": ppc_result.invalid_count_log_likelihood,
+        "observed_coverage_95": predictions.loc[informative, "within_interval_95"].mean(),
+        "n_primary_metrics": len(primary),
+        "n_primary_fail": primary.count("fail"),
+        "n_primary_warning": primary.count("warning"),
+        "overall_status": overall,
+        "passed": overall in {"ok", "warning"},
+    })
+    names = OutputNames.from_args(args)
+    names.table(predictions).to_csv(out_dir / "ppc_same_cell_predictions.csv", index=False)
+    metrics.to_csv(out_dir / "ppc_same_cell_metrics.csv", index=False)
+    card.to_frame().T.to_csv(out_dir / "ppc_scorecard.csv", index=False)
+    _write_ppc_manifest(plan, out_dir, figures_dir, ppc_result.figure_sha256)
+    logging.info(
+        "Same-cell PPC (post hoc) status=%s, count bias p=%.5g, "
+        "fraction within %.5g p=%.5g, conditional LOO=%s",
+        overall, card.bias_pvalue, card.rate_tolerance, card.error_pvalue, card.loo_status,
+    )
+    return card
 
 
 def maybe_downsample_draws(draws: int, max_draws: int, seed: int) -> np.ndarray:
@@ -4911,6 +5144,9 @@ def _collect_pass2_sensitivity_row(
         "global_hdi_97p5": global_hdi[1],
         "n_convergence_warnings": int(len(warning_df)),
     }
+    if ppc_result.scorecard is not None:
+        for key in ("bias_pvalue", "error_pvalue", "overall_status", "passed"):
+            row[f"ppc_{key}"] = ppc_result.scorecard[key]
     ppc_df = ppc_result.summary_df
     row.update(
         {
@@ -5086,6 +5322,9 @@ def write_model_config(
     log_kappa_terms = list(terms["log_kappa"])
 
     d = dict(vars(args))
+    if getattr(args, "lite", False):
+        d.pop("ppc_target", None)
+        d.pop("ppc_rate_tolerance", None)
     d["model"] = "dirichlet_multinomial_cell"
     d["model_version"] = "v5_v02_fixed_lite_capable"
     d["runtime"] = {
@@ -5164,6 +5403,11 @@ def write_model_config(
         d["loo_pit_scope"] = (
             names.text("Primary LOO-PIT `loo_pit_edit_cond_refalt` uses the conditional Beta-Binomial alt|ref+alt likelihood induced by the DM hierarchy, directly targeting scEI = theta_alt / (theta_ref + theta_alt). Default primary mode writes summary/calibration and overview outputs without secondary marginal, pointwise, or stratified LOO-PIT artifacts.")
         )
+    if loo_pit_mode != "none":
+        d["loo_pit_scope"] += (
+            " Each cell uses its own PSIS-weighted discrete CDF. Ties are randomized "
+            "reproducibly using the run seed, diagnostic name and cell ID."
+        )
     d["group_effect_estimand"] = (
         "Primary group contrasts are model-based V02 edit summaries: sigmoid(eta_edit_intercept + edit_group_effect)."
     )
@@ -5182,6 +5426,17 @@ def write_model_config(
     d["lite_mode"] = lite
     if cov is not None and df is not None and not lite:
         d["ppc_output_plan"] = build_ppc_output_plan(args, cov, df).as_dict()
+        d["same_cell_ppc"] = {
+            "conditioning": "observed ref+alt depth and recovered cell editing probability",
+            "primary_metrics": list(PPC_PRIMARY_METRICS),
+            "absolute_rate_tolerance": d["ppc_output_plan"]["ppc_rate_tolerance"],
+            "post_hoc": True,
+            "two_sided": "twice the smaller inclusive paired tail, capped at one",
+            "fail_below": PPC_FAIL_BELOW, "warn_below": PPC_WARN_BELOW,
+            "scorecard": "ppc_scorecard.csv",
+            "metrics": "ppc_same_cell_metrics.csv",
+            "predictions": "ppc_same_cell_predictions.csv",
+        }
     d["sensitivity_scope"] = (
         "Sensitivity analysis uses ADVI meanfield for both baseline and perturbation settings and basic PPC for promoted settings."
     )
@@ -5259,11 +5514,13 @@ def _run_sensitivity_pass2_task_local(
         model = build_dirichlet_multinomial_model(df, cov, sens_args)
         idata = fit_model(model, sens_args)
         warning_df = evaluate_convergence(idata, run_out_dir, base_args.fig_format)
+        cell_post = compute_cell_posterior_draws(idata, df, cov, sens_args)
         ppc_result = run_posterior_predictive_checks(
             model=model,
             idata=idata,
             df=df,
             args=sens_args,
+            cell_post=cell_post,
             out_dir=run_out_dir,
             fig_format=base_args.fig_format,
             seed=base_args.seed,
@@ -5271,7 +5528,6 @@ def _run_sensitivity_pass2_task_local(
             dm_alpha_offset=sens_args.dm_alpha_offset,
             cov=cov,
         )
-        cell_post = compute_cell_posterior_draws(idata, df, cov, sens_args)
         names.table(cell_post.summary_df).to_csv(
             names.path(run_out_dir / "cell_adjusted_scei_posterior.csv"), index=False
         )
@@ -5543,12 +5799,11 @@ def render_quick_report(
     additional_notes: Optional[List[str]],
     out_path: Path,
     ppc_output_plan: Optional[PpcOutputPlan] = None,
+    same_cell_card: Optional[pd.Series] = None,
 ) -> None:
     names = OutputNames.from_args(args)
     lines = []
-    lines.append(
-        "# Bayesian RNA Editing Analysis Report (Collapsed Dirichlet-Multinomial + Exact Cell-Composition Recovery)"
-    )
+    lines.append(_REPORT_TITLE)
     lines.append("")
     lines.append("## Data Summary")
     lines.append(f"- Cells analyzed: {len(df)}")
@@ -5596,6 +5851,29 @@ def render_quick_report(
     lines.append("")
 
     lines.append("## Posterior Predictive Checks")
+    if same_cell_card is not None:
+        lines.extend([
+            "",
+            "### Same-cell repeat measurements (post hoc)",
+            "",
+            f"- Same-cell status **{same_cell_card['overall_status']}** "
+            f"({same_cell_card['n_replicates']} replicates). "
+            f"Conditional LOO status **{same_cell_card['loo_status']}**.",
+            f"- Total editing count bias p = {same_cell_card['bias_pvalue']:.5g}. "
+            f"Fraction of cells with absolute rate error at most {same_cell_card['rate_tolerance']:.5g} "
+            f"has p = {same_cell_card['error_pvalue']:.5g}.",
+            "- Simulated repeats use the fitted cells at their observed ref+alt depths. "
+            "The error criterion was chosen after looking at data. This exploratory check "
+            "cannot establish independent replication or overall model fit.",
+            "- See `diagnostics/ppc_scorecard.csv` for the score, "
+            "`diagnostics/ppc_same_cell_metrics.csv` for the paired statistics and "
+            "`diagnostics/ppc_same_cell_predictions.csv` for predictive intervals.",
+        ])
+        if same_cell_card["invalid_count_log_likelihood"]:
+            lines.append("- The count log likelihood was non-finite or exceeded zero beyond numerical tolerance.")
+        if same_cell_card["loo_incomplete"]:
+            lines.append("- Conditional LOO calibration was missing or incomplete.")
+        lines.extend(["", "### Population diagnostics (unscored)", ""])
     lite = bool(getattr(args, "lite", False))
     if lite:
         lines.append(
@@ -5613,7 +5891,9 @@ def render_quick_report(
             )
     if loo_pit_summary_df is not None and not loo_pit_summary_df.empty:
         lines.append(
-            "- PPC scorecard and global summaries are written to `diagnostics/ppc_scorecard.csv` and `diagnostics/ppc_global_summary.csv`; LOO-PIT and Pareto-k calibration metrics are reported separately in `diagnostics/loo_pit_calibration_summary.csv`. The current PPC output plan and written managed artifacts are listed in `diagnostics/ppc_output_manifest.json`."
+            "- LOO-PIT and Pareto-k calibration metrics are in "
+            "`diagnostics/loo_pit_calibration_summary.csv`. "
+            "The output list is in `diagnostics/ppc_output_manifest.json`."
         )
     monitor_stats = [
         "obs_alt_nonfinite_prop",
@@ -5643,7 +5923,7 @@ def render_quick_report(
         lines.append("- LOO-PIT diagnostics were skipped by `--loo-pit-mode none`.")
     else:
         lines.append(
-            names.text("- Primary LOO-PIT is `loo_pit_edit_cond_refalt`, a conditional alt|ref+alt check targeted to scEI = theta_alt / (theta_ref + theta_alt); discrete counts are smoothed before PIT calculation and Pareto-k uses a chain-aware relative efficiency.")
+            names.text("- Primary LOO-PIT is `loo_pit_edit_cond_refalt`, a conditional alt|ref+alt check targeted to scEI = theta_alt / (theta_ref + theta_alt). Each cell uses its own PSIS-weighted discrete CDF. The run seed, diagnostic name and cell ID determine the position within ties. Pareto-k uses a chain-aware relative efficiency.")
         )
         if loo_pit_mode == "full":
             lines.append(
@@ -6006,6 +6286,18 @@ def parse_args() -> argparse.Namespace:
         help="Maximum posterior predictive replicates used for PPC.",
     )
     parser.add_argument(
+        "--ppc-target",
+        choices=["same-cell"],
+        default="same-cell",
+        help="Score repeat measurements for the fitted cells at their observed ref+alt depths.",
+    )
+    parser.add_argument(
+        "--ppc-rate-tolerance",
+        type=float,
+        default=DEFAULT_PPC_RATE_TOLERANCE,
+        help="Absolute editing rate error tolerance (default 0.001, or 0.1 percentage point).",
+    )
+    parser.add_argument(
         "--ppc-mode",
         choices=["basic", "full"],
         default="basic",
@@ -6182,6 +6474,8 @@ def parse_args() -> argparse.Namespace:
         raise ValueError("--prior_predictive_samples must be > 0.")
     if args.ppc_max_samples <= 0:
         raise ValueError("--ppc_max_samples must be > 0.")
+    if not 0 < args.ppc_rate_tolerance < 1:
+        raise ValueError("--ppc-rate-tolerance must be strictly between 0 and 1.")
     if args.ppc_plots is None:
         args.ppc_plots = args.ppc_mode
     if args.ppc_cell_chunk_size <= 0:
@@ -6256,13 +6550,18 @@ def analyze(args: argparse.Namespace) -> None:
 
     # Clean only after input/model validation, before generating this run's outputs.
     # Also remove stale optional tables and alternate figure formats on enabled runs.
+    clean_managed_ppc_outputs(out["diagnostics"], out["figures"])
+    report = out["root"] / "REPORT.md"
+    if report.is_file() and not report.is_symlink():
+        with report.open("rb") as f:
+            generated_report = f.readline(len(_REPORT_TITLE) + 2).rstrip() == _REPORT_TITLE.encode()
+        if generated_report:
+            report.unlink(missing_ok=True)
     clean_managed_prior_predictive_outputs(out["diagnostics"], out["figures"])
     clean_managed_group_outputs(out["tables"], out["figures"])
     clean_managed_cell_outputs(out["tables"], out["figures"])
-    if not args.run_sensitivity:
-        clean_managed_sensitivity_outputs(out["diagnostics"])
+    clean_managed_sensitivity_outputs(out["diagnostics"])
     if lite:
-        clean_managed_ppc_outputs(out["diagnostics"], out["figures"])
         logging.info(
             "Lite mode enabled: skipping prior predictive checks, log-likelihood, PPC, and LOO-PIT."
         )
@@ -6291,6 +6590,8 @@ def analyze(args: argparse.Namespace) -> None:
     logging.info("Evaluating convergence...")
     warning_df = evaluate_convergence(idata, out["diagnostics"], args.fig_format)
 
+    logging.info(names.text("Computing cell-level adjusted scEI posterior summaries..."))
+    cell_post = compute_cell_posterior_draws(idata, df, cov, args)
     ppc_result: Optional[PosteriorPredictiveCheckResult] = None
     if lite:
         logging.info("Lite mode enabled: posterior predictive checks skipped.")
@@ -6311,6 +6612,7 @@ def analyze(args: argparse.Namespace) -> None:
             idata=idata,
             df=df,
             args=args,
+            cell_post=cell_post,
             out_dir=out["diagnostics"],
             fig_format=args.fig_format,
             seed=args.seed,
@@ -6320,8 +6622,6 @@ def analyze(args: argparse.Namespace) -> None:
         )
         ppc_df = ppc_result.summary_df
 
-    logging.info(names.text("Computing cell-level adjusted scEI posterior summaries..."))
-    cell_post = compute_cell_posterior_draws(idata, df, cov, args)
     names.table(cell_post.summary_df).to_csv(
         names.path(out["tables"] / "cell_adjusted_scei_posterior.csv"), index=False
     )
@@ -6348,11 +6648,11 @@ def analyze(args: argparse.Namespace) -> None:
         report_notes.append("LOO-PIT diagnostics were disabled by `--loo-pit-mode none`.")
     elif args.loo_pit_mode == "full":
         report_notes.append(
-            "LOO-PIT outputs provide `loo_pit_edit_cond_refalt`, `loo_pit_alt_marginal_total`, and `loo_pit_other_marginal_total`, each with discrete-count smoothing and Pareto-k gating."
+            "LOO-PIT outputs provide `loo_pit_edit_cond_refalt`, `loo_pit_alt_marginal_total`, and `loo_pit_other_marginal_total`, each with per-cell randomized PIT and Pareto-k gating."
         )
     else:
         report_notes.append(
-            names.text("LOO-PIT outputs provide the primary scEI-targeted `loo_pit_edit_cond_refalt` diagnostic with discrete-count smoothing and Pareto-k gating.")
+            names.text("LOO-PIT outputs provide the primary scEI-targeted `loo_pit_edit_cond_refalt` diagnostic with per-cell randomized PIT and Pareto-k gating.")
         )
     report_notes.append(
         names.text("`tables/group_adjusted_scei_summary.csv` is model-based under the V02 edit structure, sigmoid(eta_edit_intercept + edit_group_effect). Observed-mix latent-cell summaries are also saved for descriptive comparison.")
@@ -6490,6 +6790,7 @@ def analyze(args: argparse.Namespace) -> None:
         additional_notes=report_notes,
         out_path=out["root"] / "REPORT.md",
         ppc_output_plan=None if ppc_result is None else ppc_result.output_plan,
+        same_cell_card=None if ppc_result is None else ppc_result.scorecard,
     )
 
     logging.info("Analysis complete. Outputs written to: %s", out["root"])
